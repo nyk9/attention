@@ -385,6 +385,52 @@ fn report_pairs(title: &str, names: [&str; 2], pairs: &[(f64, f64)]) {
     eprintln!("  中央値の比({} / {}): {:.2}", names[0], names[1], a[0] / b[0]);
 }
 
+/// 前処理 → Palm 推論を続けて実行し、それぞれと合計の時間を新旧で出す(full-frame)。
+/// `interval_ms` > 0 なら 1 回ごとにその間隔まで待ち、カメラのように間が空く条件にする。
+/// 新旧は同じフレームで続けて測り、順番はフレーム・周ごとに入れ替える。
+fn report_with_inference(
+    frames: &[Array3<u8>],
+    rounds: usize,
+    interval_ms: u64,
+    arms: [(&str, Preprocess); 2],
+) {
+    let mut palm = Session::builder().unwrap().commit_from_file(PALM_MODEL).unwrap();
+    let mut times: [[Vec<f64>; 3]; 2] = Default::default();
+    for round in 0..rounds + 1 {
+        for (i, frame) in frames.iter().enumerate() {
+            let roi = Roi::full(frame.shape()[1] as u32, frame.shape()[0] as u32);
+            for k in 0..2 {
+                let arm = (round + i + k) % 2;
+                let start = Instant::now();
+                let pre = (arms[arm].1)(black_box(frame), roi).unwrap();
+                let t_pre = start.elapsed().as_secs_f64() * 1e3;
+                let input = Value::from_array((pre.shape, pre.data)).unwrap();
+                black_box(palm.run(ort::inputs!["input_1" => input]).unwrap());
+                let total = start.elapsed().as_secs_f64() * 1e3;
+                if round > 0 {
+                    // 最初の 1 周は慣らし
+                    for (v, t) in times[arm].iter_mut().zip([t_pre, total - t_pre, total]) {
+                        v.push(t);
+                    }
+                }
+                let wait = std::time::Duration::from_millis(interval_ms);
+                std::thread::sleep(wait.saturating_sub(start.elapsed()));
+            }
+        }
+    }
+    eprintln!("[full-frame: 前処理 → 推論、間隔 {interval_ms} ms] n={}", times[0][0].len());
+    for ((name, _), v) in arms.iter().zip(&mut times) {
+        let m = v.each_mut().map(|v| {
+            v.sort_by(f64::total_cmp);
+            [0.5, 0.1, 0.9].map(|q| tests::percentile(v, q))
+        });
+        eprintln!(
+            "  {name}: 前処理 {:.2} / 推論 {:.2} / 合計 中央値 {:.2} ms(p10 {:.2}、p90 {:.2})",
+            m[0][0], m[1][0], m[2][0], m[2][1], m[2][2]
+        );
+    }
+}
+
 /// 旧実装と現行実装の所要時間を、同じプロセス・同じ実フレームで対比較する。
 /// 旧同士の比較も同じ形で出すので、その差を測定の誤差幅の目安として読む。
 /// フレームは先に全部メモリへ読み、ffmpeg が終わってから測る。**他の重い処理が無い状態で実行すること**。
@@ -431,6 +477,10 @@ fn palm_preprocess_bench() {
 
     let old: Preprocess = preprocess_for_palm_roi_reference;
     let new: Preprocess = preprocess_for_palm_roi;
+    // 前処理だけ速くても直後の推論が遅くなれば意味がないので、続けて実行した合計も見る
+    for interval_ms in [0, 33] {
+        report_with_inference(&frames, rounds.min(4), interval_ms, [("旧", old), ("新", new)]);
+    }
     for mode in [PalmRoiMode::FullFrame, PalmRoiMode::CenterSquare] {
         time_pairs(&frames[..1], mode, 3, old, new); // 慣らし(結果は捨てる)
         let label = mode.label();

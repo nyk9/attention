@@ -244,7 +244,9 @@ mod tests {
         assert!((g.runs.current_best() - 1.1).abs() < 1e-6, "{}", g.runs.current_best());
         assert!(hand_run::passes(g.runs.current_best()));
         assert_eq!(hands_big_text(g.hands.as_deref()), "右手");
+        g.edge = EdgeStatus { left: true, ..Default::default() };
         g.reset_session();
+        assert!(!g.edge.any(), "前のセッションの縁の判定は残らない");
         assert_eq!(g.runs.current_best(), 0.0);
         assert_eq!(hands_big_text(g.hands.as_deref()), "-");
     }

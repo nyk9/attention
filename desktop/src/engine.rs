@@ -49,7 +49,7 @@ const HAND_SAMPLES_MAX: usize = 512;
 pub enum OverlayKind {
     /// ライブ認識: 検出範囲の枠と手の骨格(従来どおり)
     Live,
-    /// 撮影ガイド: 上に加えて立ち位置ガイド枠、縁に近づいたら検出範囲の枠を赤く。
+    /// 撮影ガイドの重ね描き(撮影ガイド・撮影・クイズで使う): 上に加えて立ち位置ガイド枠、縁に近づいたら検出範囲の枠を赤く。
     /// 受信時刻つきの手サンプルと縁の判定も Inbox に入れる
     CaptureGuide,
 }
@@ -134,9 +134,9 @@ pub struct Drained<F> {
     pub frame: Option<F>,
     pub status: Option<EngineEvent>,
     pub events: Vec<Incoming>,
-    /// 撮影ガイドのときだけ入る: status の手の有無と受信時刻(全件、時刻順)
+    /// `OverlayKind::CaptureGuide` のときだけ入る: status の手の有無と受信時刻(全件、時刻順)
     pub hand_samples: Vec<HandSample>,
-    /// 撮影ガイドのときだけ入る: 最新のプレビューでの縁の判定
+    /// `OverlayKind::CaptureGuide` のときだけ入る: 最新のプレビューでの縁の判定
     pub edge: Option<EdgeStatus>,
 }
 

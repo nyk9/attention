@@ -1,7 +1,10 @@
 mod live;
 #[cfg(test)]
 mod live_diag;
+#[cfg(test)]
+mod palm_preprocess_tests;
 mod progress;
+mod triangle_resize;
 
 use anyhow::{Context, Result};
 use dialoguer::{theme::ColorfulTheme, Input, MultiSelect, Select};
@@ -1933,6 +1936,7 @@ impl Roi {
     fn full(w: u32, h: u32) -> Self {
         Roi { x: 0, y: 0, w, h }
     }
+    #[cfg(test)]
     fn is_full(&self, w: u32, h: u32) -> bool {
         self.x == 0 && self.y == 0 && self.w == w && self.h == h
     }
@@ -2255,10 +2259,82 @@ fn preprocess_for_palm(frame: &Array3<u8>) -> Result<PalmPreprocess> {
     preprocess_for_palm_roi(frame, Roi::full(w, h))
 }
 
-/// ROI を切り出してから 192x192 へレターボックスする。
-/// `roi` がフレーム全体のときはクロップを行わず、従来の `preprocess_for_palm` と
-/// ビット単位で同じテンソルを返す(既定挙動の非変更を担保)。
+/// ROI を切り出してから 192x192 へレターボックスする(縦横比を保って縮小し、余白は黒)。
+/// `roi` はフレーム内にクランプする。空の ROI は全面黒になる。
+///
+/// **`image` 0.25.10 の `crop_imm` → `resize(Triangle)` → `overlay` → `/255` とビット単位で
+/// 同じ値を返す**(旧実装 `preprocess_for_palm_roi_reference` との比較テストで固定)。
+/// 中間画像を作らず、出力 1 行ごとに縦→横の順で計算する。
+/// 式や加算順を変えてはいけない理由は `triangle_resize` のモジュール doc を参照。
 fn preprocess_for_palm_roi(frame: &Array3<u8>, roi: Roi) -> Result<PalmPreprocess> {
+    let frame_h = frame.shape()[0] as u32;
+    let frame_w = frame.shape()[1] as u32;
+    // 標準配置(行優先で連続)なら借用、そうでなければ論理順へコピーする。
+    let standard = frame.as_standard_layout();
+    let src = standard
+        .as_slice()
+        .filter(|s| s.len() >= frame_w as usize * frame_h as usize * 3)
+        .context("failed to read RGB frame for palm preprocess")?;
+    // image::imageops::crop_imm と同じクランプ
+    let x0 = roi.x.min(frame_w);
+    let y0 = roi.y.min(frame_h);
+    let w = roi.w.min(frame_w - x0);
+    let h = roi.h.min(frame_h - y0);
+
+    let size = PALM_INPUT_SIZE as f32;
+    let ratio = (size / w as f32).min(size / h as f32);
+    let new_w = ((w as f32) * ratio).round() as u32;
+    let new_h = ((h as f32) * ratio).round() as u32;
+    let left = PALM_INPUT_SIZE.saturating_sub(new_w) / 2;
+    let top = PALM_INPUT_SIZE.saturating_sub(new_h) / 2;
+
+    let side = PALM_INPUT_SIZE as usize;
+    let mut data = vec![0.0f32; side * side * 3]; // 黒背景(0 / 255 = +0.0)
+    if w > 0 && h > 0 && new_w > 0 && new_h > 0 {
+        let stride = frame_w as usize * 3;
+        let origin = y0 as usize * stride + x0 as usize * 3;
+        let row_len = w as usize * 3;
+        let out_len = new_w as usize * 3;
+        let rows = data
+            .chunks_exact_mut(side * 3)
+            .skip(top as usize)
+            .take(new_h as usize)
+            .map(|r| &mut r[left as usize * 3..][..out_len]);
+        if (new_w, new_h) == (w, h) {
+            // image::imageops::resize は同寸なら再標本化せずにコピーする
+            for (y, dst) in rows.enumerate() {
+                let line = &src[origin + y * stride..][..row_len];
+                for (d, &p) in dst.iter_mut().zip(line) {
+                    *d = p as f32 / 255.0;
+                }
+            }
+        } else {
+            let ay = triangle_resize::triangle_axis(h, new_h);
+            let ax = triangle_resize::triangle_axis(w, new_w);
+            let mut acc = vec![0.0f32; row_len];
+            for (y, dst) in rows.enumerate() {
+                let (first_row, ws) = ay.taps(y);
+                let first = origin + first_row * stride;
+                triangle_resize::accumulate_rows(&mut acc, src, first, stride, ws);
+                triangle_resize::resample_row(dst, &acc, &ax);
+            }
+        }
+    }
+    Ok(PalmPreprocess {
+        shape: vec![1usize, side, side, 3],
+        data,
+        pad_left_orig: left as f32 / ratio,
+        pad_top_orig: top as f32 / ratio,
+        scale: w.max(h) as f32,
+        offset_x: roi.x as f32,
+        offset_y: roi.y as f32,
+    })
+}
+
+/// 高速化前の `preprocess_for_palm_roi`(`image` 0.25.10 の crop / resize / overlay をそのまま使う版)。
+/// 現行実装とのビット一致を確かめる基準なので、**関数名以外は変えない**。
+#[cfg(test)]
+fn preprocess_for_palm_roi_reference(frame: &Array3<u8>, roi: Roi) -> Result<PalmPreprocess> {
     let h = frame.shape()[0] as u32;
     let w = frame.shape()[1] as u32;
     let raw: Vec<u8> = frame.iter().copied().collect();
@@ -4486,7 +4562,7 @@ mod tests {
 
     /// 昇順ソート済みの値の q 分位点(最近順位法。q=0.5 が中央値、0.9 が 90% 点)
     // [TEST向き] 純粋関数
-    fn percentile(sorted: &[f64], q: f64) -> f64 {
+    pub(crate) fn percentile(sorted: &[f64], q: f64) -> f64 {
         if sorted.is_empty() {
             return f64::NAN;
         }

@@ -15,23 +15,22 @@ use gpui_component::{
     v_flex, ActiveTheme, Disableable, Sizable,
 };
 
-/// 開始前に出す、映像に重なる枠の説明。`silhouette::GUIDE_LEGEND` は枠の由来の説明で、
-/// 観客や初めての人に「どうすればよいか」が伝わらないので、ここでは動作で書く。
-/// 検出範囲の枠は、範囲が画面全体のモデル(full-frame。既定の `rec_t10_full` もこれ)では描かれない
-/// (`overlay::draw_overlay_with`)ので、「出ているとき」と断る
-const FRAME_HINTS: [&str; 2] = [
+/// 開始前に出す、枠と警告の説明。検出範囲の枠は、範囲が画面全体のモデル(full-frame。既定の `rec_t10_full` もこれ)
+/// では描かれない(`overlay::draw_overlay_with`)ので、「枠が赤くなる」とは書かない
+const GUIDE_HINTS: [&str; 2] = [
     "・白い枠に頭と肩を合わせてください(目安)",
-    "・検出範囲の枠が出ているときは、手が縁に近づくと赤くなります",
+    "・出題中、手が映像の左右や上の端に近づくと、ここに警告が出ます",
 ];
 
 /// 出題中の警告欄の高さ(2 行分)。警告が無いときも同じ高さを空けて、ほかの表示が上下に動かないようにする
 const EDGE_WARNING_HEIGHT: f32 = 56.;
 
 /// 検出範囲の縁に手が近いときの警告文(出さないなら None)。
-/// 出題中で、エンジンが動いているときだけ。開始前・判定表示・総括では出さない
+/// 出題中で、エンジンが動いているときだけ。開始前・判定表示・総括では出さない。
+/// 下の縁は対象外: サインの前後に手を上げ下げするたびに触れるため、警告にすると毎回出てしまう
 fn edge_warning(stage: &Stage, running: bool, edge: &EdgeStatus) -> Option<String> {
     match stage {
-        Stage::Asking { .. } if running => edge.message(),
+        Stage::Asking { .. } if running => EdgeStatus { bottom: false, ..*edge }.message(),
         Stage::Asking { .. } | Stage::Ready | Stage::Judged { .. } | Stage::Summary => None,
     }
 }
@@ -185,7 +184,7 @@ impl LiveApp {
                 .child(
                     v_flex()
                         .gap_1()
-                        .children(FRAME_HINTS.map(|t| div().text_size(px(16.)).child(t))),
+                        .children(GUIDE_HINTS.map(|t| div().text_size(px(16.)).child(t))),
                 )
                 .child(
                     Button::new("quiz-start")
@@ -382,6 +381,26 @@ mod tests {
         assert_eq!(edge_warning(&asking, true, &FAR), None);
         assert_eq!(edge_warning(&asking, false, &NEAR), None);
         assert_eq!(edge_warning(&asking, false, &FAR), None);
+    }
+
+    #[test]
+    fn edge_warning_ignores_the_bottom_edge() {
+        let asking = Stage::Asking { since: 1.0 };
+        let bottom = EdgeStatus { bottom: true, ..FAR };
+        assert_eq!(edge_warning(&asking, true, &bottom), None);
+        // ほかの縁と同時なら、下を除いた文にする
+        let all = EdgeStatus { left: true, right: true, top: true, bottom: true };
+        assert_eq!(
+            edge_warning(&asking, true, &all).as_deref(),
+            Some("検出範囲の左・右・上の縁に手が近づいています")
+        );
+        for (edge, side) in [
+            (EdgeStatus { left: true, ..bottom }, "左"),
+            (EdgeStatus { right: true, ..bottom }, "右"),
+            (EdgeStatus { top: true, ..bottom }, "上"),
+        ] {
+            assert_eq!(edge_warning(&asking, true, &edge), Some(format!("検出範囲の{side}の縁に手が近づいています")));
+        }
     }
 
     #[test]

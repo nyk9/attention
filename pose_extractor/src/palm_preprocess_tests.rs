@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::hint::black_box;
 use std::time::Instant;
 
-/// 新旧の出力をビット単位で比べる唯一の入口。両方 Err なら一致とみなす。
+/// 新旧の出力をビット単位で比べる唯一の入口。両方 Ok を求める(両方 Err は「比べていない」ので
+/// 一致に数えない。Err になる入力は専用のテストで見る)。
 /// 不一致なら、どこが違うかの短い説明を返す。
 fn compare(frame: &Array3<u8>, roi: Roi) -> std::result::Result<(), String> {
     let (old, new) = match (
@@ -17,9 +18,8 @@ fn compare(frame: &Array3<u8>, roi: Roi) -> std::result::Result<(), String> {
         preprocess_for_palm_roi(frame, roi),
     ) {
         (Ok(old), Ok(new)) => (old, new),
-        (Err(_), Err(_)) => return Ok(()),
         (old, new) => {
-            return Err(format!("片方だけ Err: 旧 ok={} 新 ok={}", old.is_ok(), new.is_ok()))
+            return Err(format!("Err になった: 旧 ok={} 新 ok={}", old.is_ok(), new.is_ok()))
         }
     };
     if old.shape != new.shape || old.data.len() != new.data.len() {
@@ -331,6 +331,7 @@ fn palm_eq_real_selected_frames() {
         takes.len(),
         bad.len()
     );
+    assert_eq!(missing, 0, "読めなかった選択フレームがある");
     assert_eq!(compared, frames * 2);
     assert!(bad.is_empty(), "不一致(先頭 10 件): {:#?}", &bad[..bad.len().min(10)]);
 }

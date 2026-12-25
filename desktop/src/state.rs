@@ -1,6 +1,7 @@
 //! 画面に出す状態(UI 非依存)。エンジンからのイベントを `apply` で畳み込む。
 //! GPUI に触れないので、ユニットテストで挙動を確かめられる。
 
+use crate::engine::OverlayKind;
 use crate::protocol::{Command, EngineEvent, RankedItem, SegmenterMode, SourceSpec, Verdict, VocabEntry};
 use crate::protocol::CaptureWord;
 use crate::quiz::{Quiz, QuizConfig};
@@ -40,9 +41,18 @@ pub enum AppMode {
 }
 
 impl AppMode {
-    /// 撮影ガイドの表示(立ち位置の枠・手の連続秒数・縁の警告・お題)を使うモードか
+    /// 撮影ガイドの右列(手の連続秒数・縁の警告文・お題と進捗)を使うモードか。お題と進捗のために撮影データを読む。
+    /// 映像に立ち位置の枠などを重ねるかは、これではなく `overlay_kind` で決まる(クイズは枠を重ねるが、データは読まない)
     pub fn shows_guide(self) -> bool {
         matches!(self, AppMode::CaptureGuide | AppMode::Capture)
+    }
+
+    /// カメラ映像に何を重ねるか。モードを増やしたらここでコンパイルエラーになるよう、`_` は使わない
+    pub fn overlay_kind(self) -> OverlayKind {
+        match self {
+            AppMode::Live => OverlayKind::Live,
+            AppMode::CaptureGuide | AppMode::Capture | AppMode::Quiz => OverlayKind::CaptureGuide,
+        }
     }
 }
 
@@ -660,6 +670,17 @@ mod tests {
         m.apply(&parse_event(r#"{"type":"ready","vocab":[],"segmenter":"manual"}"#).unwrap().unwrap());
         assert_eq!(m.phase, Phase::Running);
         m
+    }
+
+    // 重ね描き: ライブ認識だけ従来どおり、他の 3 つは立ち位置の枠つき。
+    // クイズは枠を重ねても、撮影データ(お題・進捗)は読まない
+    #[test]
+    fn overlay_kind_for_every_mode() {
+        assert_eq!(AppMode::Live.overlay_kind(), OverlayKind::Live);
+        assert_eq!(AppMode::CaptureGuide.overlay_kind(), OverlayKind::CaptureGuide);
+        assert_eq!(AppMode::Capture.overlay_kind(), OverlayKind::CaptureGuide);
+        assert_eq!(AppMode::Quiz.overlay_kind(), OverlayKind::CaptureGuide);
+        assert!(!AppMode::Quiz.shows_guide());
     }
 
     // 撮影(録画): start は登録先つきの撮影モード。ライブ認識の選択は変えない。認識結果は出さない

@@ -24,7 +24,7 @@ mod quiz_view;
 mod state;
 
 use capture_guide::{hand_run, progress as guide_progress, GuideState};
-use engine::{AppInbox, EngineHandle, EngineLocation, Incoming, OverlayKind};
+use engine::{AppInbox, EngineHandle, EngineLocation, Incoming};
 use gpui::{
     actions, div, img, prelude::*, px, rgb, rgba, size, App, Application, Bounds, Context, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyBinding, ObjectFit, Render, RenderImage, SharedString,
@@ -211,10 +211,7 @@ impl LiveApp {
         }
         self.model.begin_session();
         self.guide.reset_session();
-        let kind = match self.model.mode {
-            AppMode::Live | AppMode::Quiz => OverlayKind::Live,
-            AppMode::CaptureGuide | AppMode::Capture => OverlayKind::CaptureGuide,
-        };
+        let kind = self.model.mode.overlay_kind();
         let result: Result<EngineHandle, String> = engine::locate().and_then(|loc: EngineLocation| {
             let mut h = EngineHandle::spawn_with(&loc, kind)?;
             // 区切り方は、開始前に選んでおいた値(model.segmenter)をそのまま送る。
@@ -441,7 +438,7 @@ impl LiveApp {
             self.model.apply(&ev);
             changed = true;
         }
-        // 撮影ガイド用(エンジンを撮影ガイドで起動したときだけ入っている)
+        // 手サンプルと縁の判定(重ね描きが `OverlayKind::CaptureGuide` のモードで起動したときだけ入っている)
         for s in &d.hand_samples {
             self.guide.push_sample(s);
             changed = true;

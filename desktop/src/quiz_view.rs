@@ -1,6 +1,7 @@
 //! クイズモードの操作と画面(右カラム)。進行・判定は `quiz.rs`(UI 非依存)、ここは GPUI の描画と操作の橋渡しだけ。
 //! 判定は文字と形(○ △ ×)でも示し、色だけ・音だけに頼らない。
 
+use crate::capture_guide::edge::EdgeStatus;
 use crate::quiz::{
     Judgement, QuestionRecord, Stage, ANSWER_TIMEOUT_SECS, AUTO_ADVANCE_SECS, POINTS_CLOSE, POINTS_CORRECT,
 };
@@ -13,6 +14,26 @@ use gpui_component::{
     progress::Progress,
     v_flex, ActiveTheme, Disableable, Sizable,
 };
+
+/// 開始前に出す、枠と警告の説明。検出範囲の枠は、範囲が画面全体のモデル(full-frame。既定の `rec_t10_full` もこれ)
+/// では描かれない(`overlay::draw_overlay_with`)ので、「枠が赤くなる」とは書かない
+const GUIDE_HINTS: [&str; 2] = [
+    "・白い枠に頭と肩を合わせてください(目安)",
+    "・出題中、手が映像の左右や上の端に近づくと、ここに警告が出ます",
+];
+
+/// 出題中の警告欄の高さ(2 行分)。警告が無いときも同じ高さを空けて、ほかの表示が上下に動かないようにする
+const EDGE_WARNING_HEIGHT: f32 = 56.;
+
+/// 検出範囲の縁に手が近いときの警告文(出さないなら None)。
+/// 出題中で、エンジンが動いているときだけ。開始前・判定表示・総括では出さない。
+/// 下の縁は対象外: サインの前後に手を上げ下げするたびに触れるため、警告にすると毎回出てしまう
+fn edge_warning(stage: &Stage, running: bool, edge: &EdgeStatus) -> Option<String> {
+    match stage {
+        Stage::Asking { .. } if running => EdgeStatus { bottom: false, ..*edge }.message(),
+        Stage::Asking { .. } | Stage::Ready | Stage::Judged { .. } | Stage::Summary => None,
+    }
+}
 
 /// 判定の色(背景, 文字)。色は補助で、文字と形が主
 fn judgement_colors(j: Judgement) -> (gpui::Hsla, gpui::Hsla) {
@@ -161,6 +182,11 @@ impl LiveApp {
                     "正解 {POINTS_CORRECT} 点 / おしい(上位3位以内) {POINTS_CLOSE} 点 / ちがう・パス・時間切れ 0 点。1問 {ANSWER_TIMEOUT_SECS:.0} 秒"
                 ))))
                 .child(
+                    v_flex()
+                        .gap_1()
+                        .children(GUIDE_HINTS.map(|t| div().text_size(px(16.)).child(t))),
+                )
+                .child(
                     Button::new("quiz-start")
                         .primary()
                         .large()
@@ -203,6 +229,21 @@ impl LiveApp {
                             .outline()
                             .label("パス")
                             .on_click(cx.listener(|this, _, _w, cx| this.quiz_pass(cx))),
+                    )
+                    // 警告はカードの一番下。枠は常に置き、中身だけ出し入れする(お題・残り時間・ボタンを動かさない)
+                    .child(
+                        div().h(px(EDGE_WARNING_HEIGHT)).flex_shrink_0().children(
+                            edge_warning(&q.stage, self.model.quiz_running(), &self.guide.edge).map(|m| {
+                                div()
+                                    .pl_2()
+                                    .border_l_4()
+                                    .border_color(rgb(0xff5252))
+                                    .text_size(px(16.))
+                                    .line_height(px(24.))
+                                    .line_clamp(2)
+                                    .child(SharedString::from(m))
+                            }),
+                        ),
                     )
                     .into_any_element()
             }
@@ -320,5 +361,56 @@ impl LiveApp {
             }
         };
         v_flex().gap_3().child(header).child(body).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEAR: EdgeStatus = EdgeStatus { left: false, right: true, top: false, bottom: false };
+    const FAR: EdgeStatus = EdgeStatus { left: false, right: false, top: false, bottom: false };
+
+    #[test]
+    fn edge_warning_only_while_asking_and_running() {
+        let asking = Stage::Asking { since: 1.0 };
+        assert_eq!(
+            edge_warning(&asking, true, &NEAR).as_deref(),
+            Some("検出範囲の右の縁に手が近づいています")
+        );
+        assert_eq!(edge_warning(&asking, true, &FAR), None);
+        assert_eq!(edge_warning(&asking, false, &NEAR), None);
+        assert_eq!(edge_warning(&asking, false, &FAR), None);
+    }
+
+    #[test]
+    fn edge_warning_ignores_the_bottom_edge() {
+        let asking = Stage::Asking { since: 1.0 };
+        let bottom = EdgeStatus { bottom: true, ..FAR };
+        assert_eq!(edge_warning(&asking, true, &bottom), None);
+        // ほかの縁と同時なら、下を除いた文にする
+        let all = EdgeStatus { left: true, right: true, top: true, bottom: true };
+        assert_eq!(
+            edge_warning(&asking, true, &all).as_deref(),
+            Some("検出範囲の左・右・上の縁に手が近づいています")
+        );
+        for (edge, side) in [
+            (EdgeStatus { left: true, ..bottom }, "左"),
+            (EdgeStatus { right: true, ..bottom }, "右"),
+            (EdgeStatus { top: true, ..bottom }, "上"),
+        ] {
+            assert_eq!(edge_warning(&asking, true, &edge), Some(format!("検出範囲の{side}の縁に手が近づいています")));
+        }
+    }
+
+    #[test]
+    fn edge_warning_never_outside_asking() {
+        for stage in [Stage::Ready, Stage::Judged { since: 1.0 }, Stage::Summary] {
+            for running in [true, false] {
+                for edge in [NEAR, FAR] {
+                    assert_eq!(edge_warning(&stage, running, &edge), None, "{stage:?} running={running} {edge:?}");
+                }
+            }
+        }
     }
 }

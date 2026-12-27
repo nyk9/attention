@@ -10,7 +10,9 @@ path = "src/main.rs"
 [dependencies]
 # 版を固定する(=)。Cargo.lock は git に入っていないので、固定しないと新しい rc が選ばれ、API の変更で
 # ビルドできない(2.0.0-rc.15 で確認)
-ort = { version = "=2.0.0-rc.12", features = ["download-binaries"] }
+# 既定の機能から copy-dylibs だけを外している。Windows で DirectML.dll を target に写す機能だが、
+# 新しい Cargo では中間ファイルの置き場所が変わり、写し先が見つからずビルドが止まる(CPU 推論なので DLL は使わない)
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"] }
 ndarray = "0.16"
 image = "0.25"
 dialoguer = "0.11"

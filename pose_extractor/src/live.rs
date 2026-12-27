@@ -275,10 +275,54 @@ impl CameraApi {
 /// コマ落ちするので大きくする(yuyv422 で約 2 秒分。こちらは読み続けるので遅延は溜まらない)
 const DSHOW_RTBUFSIZE: &str = "256M";
 
+/// カメラに要求する映像の形式
+#[derive(Debug, Clone, PartialEq)]
+struct CameraFormat {
+    width: u32,
+    height: u32,
+    /// None なら指定せず、カメラの既定に任せる
+    fps: Option<u32>,
+    /// 形式の指定(例: "-vcodec" と "mjpeg")。None なら ffmpeg が選ぶ
+    codec: Option<(&'static str, String)>,
+}
+
+impl CameraFormat {
+    /// 学習データの撮影と同じ 1920x1080 / 30fps。Mac は常にこれ
+    fn standard() -> Self {
+        Self { width: CAMERA_CAPTURE_W, height: CAMERA_CAPTURE_H, fps: Some(CAMERA_FPS), codec: None }
+    }
+
+    /// 中央を 3:2 に切って 1620x1080 にするフィルタ。標準の形式では切るだけ、それ以外は拡大・縮小もする
+    /// (座標は幅・高さで正規化されるので、縦横比さえ学習時と同じなら位置はずれない)
+    fn filter(&self) -> String {
+        let (w, h) = (self.width.min(self.height * 3 / 2), self.height.min(self.width * 2 / 3));
+        if (w, h) == (CAMERA_CROP_W, CAMERA_CAPTURE_H) {
+            format!("crop={}:{}", w, h)
+        } else {
+            format!("crop={}:{},scale={}:{}", w & !1, h & !1, CAMERA_CROP_W, CAMERA_CAPTURE_H)
+        }
+    }
+
+    /// 標準と違う形式を使うときに、画面へ出す警告
+    fn notice(&self) -> Option<String> {
+        (*self != Self::standard()).then(|| {
+            format!(
+                "カメラが {}x{} / {}fps に対応していないため、{}x{} / {} で動かします。認識の精度が下がる可能性があります",
+                CAMERA_CAPTURE_W,
+                CAMERA_CAPTURE_H,
+                CAMERA_FPS,
+                self.width,
+                self.height,
+                self.fps.map_or("カメラの既定の fps".into(), |f| format!("{f}fps")),
+            )
+        })
+    }
+}
+
 /// カメラ入力で ffmpeg に渡す引数。実行はしない純粋関数(テスト用に分離)。
 /// `device` は avfoundation ならデバイス番号("0" = FaceTime HD カメラ)、
 /// dshow ならカメラの名前(番号は先に `dshow::resolve_dshow_device` で名前にする)。
-fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
+fn camera_ffmpeg_args_for(api: CameraApi, device: &str, format: &CameraFormat) -> Vec<String> {
     // -nostdin: ffmpeg は既定で端末の標準入力を読み(q で終了する等)、端末を raw モードにする。
     // 放置すると Enter / q が ffmpeg に奪われ、こちらのキー入力が届かなくなる
     let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-f"]
@@ -293,11 +337,16 @@ fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
                 .map(|s| s.to_string()),
         ),
     }
-    args.extend(["-framerate".into(), CAMERA_FPS.to_string()]);
+    if let Some(fps) = format.fps {
+        args.extend(["-framerate".into(), fps.to_string()]);
+    }
     args.extend([
         "-video_size".into(),
-        format!("{}x{}", CAMERA_CAPTURE_W, CAMERA_CAPTURE_H),
+        format!("{}x{}", format.width, format.height),
     ]);
+    if let Some((option, value)) = &format.codec {
+        args.extend([option.to_string(), value.clone()]);
+    }
     if let Some(fmt) = CAMERA_INPUT_PIXEL_FORMAT {
         args.extend(["-pixel_format".into(), fmt.to_string()]);
     }
@@ -308,10 +357,7 @@ fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
     };
     args.extend(["-i".into(), input]);
     // 中央を 1620x1080 に切る(crop の x,y を省略すると中央)。学習データと同じ寸法にする
-    args.extend([
-        "-vf".into(),
-        format!("crop={}:{}", CAMERA_CROP_W, CAMERA_CAPTURE_H),
-    ]);
+    args.extend(["-vf".into(), format.filter()]);
     // -fps_mode passthrough: 届いたフレームをそのまま流す。指定しないと(出力が一定フレームレート扱いになり)
     // avfoundation の時刻とずれて、1 枚目のフレームだけが延々と複製される(実機で確認)
     args.extend(["-fps_mode".into(), "passthrough".into()]);
@@ -325,12 +371,18 @@ fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
 
 /// この OS 用のカメラ引数。Windows では番号を名前に直すために ffmpeg で一覧を取ることがある(失敗しうる)
 /// `cancelled` が true を返したら(終了要求)、一覧を待たずに `StopRequested` で引き返す
-fn camera_ffmpeg_args(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>> {
+/// 2 つ目の戻り値は、標準と違う形式で動かすときの警告(画面に出す)
+fn camera_ffmpeg_args(device: &str, cancelled: &dyn Fn() -> bool) -> Result<(Vec<String>, Option<String>)> {
     let api = CameraApi::current();
-    Ok(match api {
-        CameraApi::AvFoundation => camera_ffmpeg_args_for(api, device),
-        CameraApi::Dshow => camera_ffmpeg_args_for(api, &dshow::resolve_dshow_device(device, cancelled)?),
-    })
+    let (device, format) = match api {
+        CameraApi::AvFoundation => (device.to_string(), CameraFormat::standard()),
+        CameraApi::Dshow => {
+            let name = dshow::resolve_dshow_device(device, cancelled)?;
+            let format = dshow::choose_camera_format(&name, cancelled)?;
+            (name, format)
+        }
+    };
+    Ok((camera_ffmpeg_args_for(api, &device, &format), format.notice()))
 }
 
 /// カメラが止まったときの文言に足す、Windows だけの許可の案内(Mac では空)
@@ -437,6 +489,8 @@ impl StderrTail {
 struct CameraSource {
     child: Child,
     stderr: Option<StderrTail>,
+    /// 標準と違う形式で動かしているときの警告(画面に出す)
+    notice: Option<String>,
     shared: Arc<(Mutex<LatestSlot>, Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
     start: Instant,
@@ -452,8 +506,9 @@ impl CameraSource {
     /// 注意: ここで**カメラが起動する**(初回はターミナルアプリにカメラ権限のダイアログが出る)
     /// `cancelled` は終了要求が来ているか(カメラの一覧を取っている間に見る)
     fn open(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Self> {
+        let (args, notice) = camera_ffmpeg_args(device, cancelled)?;
         let mut child = Command::new("ffmpeg")
-            .args(camera_ffmpeg_args(device, cancelled)?)
+            .args(args)
             // 端末の標準入力を引き継がせない(-nostdin と二重で、キー入力を奪われないようにする)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -479,6 +534,7 @@ impl CameraSource {
         Ok(Self {
             child,
             stderr,
+            notice,
             shared,
             reader: Some(reader),
             start,
@@ -1780,6 +1836,9 @@ pub fn live_wizard(theme: &ColorfulTheme) -> Result<()> {
                 );
             }
             let mut source = CameraSource::open(device.trim(), &|| false)?;
+            if let Some(notice) = &source.notice {
+                println!("{}", notice);
+            }
             println!("{}\n(カメラ映像・特徴量は保存しません)\n", camera_usage(mode));
             let mut keys = StdinKeys::spawn();
             let mut segmenter = make_segmenter(mode);
@@ -1952,6 +2011,7 @@ mod tests {
         let mut cam = CameraSource {
             child,
             stderr: None,
+            notice: None,
             // ffmpeg が止まったあとの状態(フレーム無し・closed)
             shared: Arc::new((
                 Mutex::new(LatestSlot {
@@ -2104,7 +2164,7 @@ mod tests {
     // カメラ起動の引数(実行はしない): avfoundation 入力・1920x1080 を 1620 幅に中央クロップ・rgb24
     #[test]
     fn camera_args_capture_then_crop_to_training_size() {
-        let a = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0");
+        let a = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0", &CameraFormat::standard());
         let joined = a.join(" ");
         assert!(joined.contains("-f avfoundation"));
         assert!(joined.contains("-framerate 30"));
@@ -2123,7 +2183,7 @@ mod tests {
     // Windows 用の引数(Mac でもテストできる): dshow 入力・名前指定・出力側は共通
     #[test]
     fn camera_args_for_dshow_use_the_device_name() {
-        let a = camera_ffmpeg_args_for(CameraApi::Dshow, "USB カメラ");
+        let a = camera_ffmpeg_args_for(CameraApi::Dshow, "USB カメラ", &CameraFormat::standard());
         let pos = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[pos("-f") + 1], "dshow");
         assert_eq!(a[pos("-rtbufsize") + 1], DSHOW_RTBUFSIZE);
@@ -2132,9 +2192,28 @@ mod tests {
         assert_eq!(a[pos("-i") + 1], "video=USB カメラ");
         assert!(pos("-rtbufsize") < pos("-i"), "入力側のオプション");
         // -i より後ろは avfoundation と同じ
-        let mac = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0");
+        let mac = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0", &CameraFormat::standard());
         let mac_pos = mac.iter().position(|x| x == "-i").unwrap();
         assert_eq!(a[pos("-i") + 2..], mac[mac_pos + 2..]);
+    }
+
+    // 1080p に対応しないカメラ: 中央の 3:2 を切って学習時の寸法へ拡大し、警告を出す
+    #[test]
+    fn other_camera_formats_are_cropped_to_3_2_and_scaled() {
+        let format = |width, height| CameraFormat { width, height, fps: Some(30), codec: None };
+        assert_eq!(CameraFormat::standard().filter(), "crop=1620:1080");
+        assert_eq!(CameraFormat::standard().notice(), None);
+        assert_eq!(format(1280, 720).filter(), "crop=1080:720,scale=1620:1080");
+        assert_eq!(format(640, 480).filter(), "crop=640:426,scale=1620:1080");
+        assert_eq!(format(1920, 1200).filter(), "crop=1800:1200,scale=1620:1080");
+        assert!(format(1280, 720).notice().unwrap().contains("1280x720 / 30fps"));
+
+        let pinned = CameraFormat { fps: None, codec: Some(("-vcodec", "mjpeg".into())), ..format(1280, 720) };
+        let a = camera_ffmpeg_args_for(CameraApi::Dshow, "cam", &pinned);
+        let pos = |s: &str| a.iter().position(|x| x == s);
+        assert_eq!(pos("-framerate"), None);
+        assert_eq!(a[pos("-vcodec").unwrap() + 1], "mjpeg");
+        assert!(pos("-vcodec") < pos("-i"), "入力側のオプション");
     }
 
     #[test]

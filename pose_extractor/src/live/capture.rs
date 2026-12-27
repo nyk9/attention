@@ -463,13 +463,11 @@ impl FfmpegInput {
     }
 
     /// 注意: ここで**カメラが起動する**
-    fn open_camera(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Self> {
-        Self::spawn(
-            camera_ffmpeg_args(device, cancelled)?,
-            CAMERA_CROP_W as usize,
-            CAMERA_CAPTURE_H as usize,
-            "camera",
-        )
+    /// 2 つ目の戻り値は、標準と違う形式で動かすときの警告
+    fn open_camera(device: &str, cancelled: &dyn Fn() -> bool) -> Result<(Self, Option<String>)> {
+        let (args, notice) = camera_ffmpeg_args(device, cancelled)?;
+        let input = Self::spawn(args, CAMERA_CROP_W as usize, CAMERA_CAPTURE_H as usize, "camera")?;
+        Ok((input, notice))
     }
 
     fn open_file(path: &Path) -> Result<Self> {
@@ -1863,7 +1861,7 @@ pub(super) fn serve_capture_real(
 ) -> Result<()> {
     let cfg = config_from_start(start)?;
     let roi = PalmRoiMode::CenterSquare;
-    let parts = match build_real(start, stop, roi) {
+    let parts = match build_real(start, stop, emitter, roi) {
         Ok(p) => p,
         Err(e) if e.downcast_ref::<StopRequested>().is_some() => {
             emitter.send(Event::Stopped { dropped_frames: 0 });
@@ -1874,7 +1872,7 @@ pub(super) fn serve_capture_real(
     serve_capture(rx, emitter, stop, cfg, parts)
 }
 
-fn build_real(start: &StartCmd, stop: &StopFlag, roi: PalmRoiMode) -> Result<CaptureParts> {
+fn build_real(start: &StartCmd, stop: &StopFlag, emitter: &Emitter, roi: PalmRoiMode) -> Result<CaptureParts> {
     let detector = HandOnly::load(roi)?;
     let tmp = TempArea::create()?;
     // ここまでで時間が経っている。終了要求がもう来ていたら、カメラを起動せずに引き返す
@@ -1891,8 +1889,11 @@ fn build_real(start: &StartCmd, stop: &StopFlag, roi: PalmRoiMode) -> Result<Cap
                 anyhow::bail!("camera の device が空です");
             }
             // 注意: ここでカメラが起動する
-            let cam = FfmpegInput::open_camera(&device, &|| stop.is_set())?;
+            let (cam, notice) = FfmpegInput::open_camera(&device, &|| stop.is_set())?;
             register_child_pid(cam.child.id());
+            if let Some(notice) = notice {
+                emitter.message("warn", notice);
+            }
             if stop.is_set() {
                 super::json_engine::kill_registered_child();
             }

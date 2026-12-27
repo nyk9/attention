@@ -1318,6 +1318,9 @@ fn build_real(start: &StartCmd, stop: &StopFlag, emitter: &Emitter) -> Result<Bu
             // 注意: ここでカメラが起動する
             let mut cam = CameraSource::open(&device, &|| stop.is_set())?;
             register_child_pid(cam.child.id());
+            if let Some(notice) = cam.notice.take() {
+                emitter.message("warn", notice);
+            }
             // ffmpeg が自分から止まって `failure_reason` が回収するときは、回収の前に PID の登録を外す
             // (回収済みの PID に監視スレッドが kill を送らないように)
             cam.set_before_reap(clear_child_pid);

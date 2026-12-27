@@ -10,6 +10,7 @@
 //! - 同じ名前のカメラが複数あるとき、名前指定では 1 台目しか選べない。Alternative name なら区別できる
 
 use super::json_engine::StopRequested;
+use super::CameraFormat;
 use anyhow::{Context, Result};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -35,6 +36,14 @@ pub(super) struct DshowDevice {
     pub(super) kind: DshowKind,
 }
 
+/// ログの行頭の "[dshow @ 000...] " / "[in#0 @ 000...] " を外す
+fn log_body(line: &str) -> &str {
+    match line.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((_, rest)) => rest.trim(),
+        None => line.trim(),
+    }
+}
+
 /// `ffmpeg -f dshow -list_devices true -i dummy` の標準エラーを解析する。
 /// ffmpeg 5 以降の `"名前" (video)` 形式と、旧来の「DirectShow video devices」見出し形式の両方を読む
 pub(super) fn parse_dshow_devices(stderr: &str) -> Vec<DshowDevice> {
@@ -44,11 +53,7 @@ pub(super) fn parse_dshow_devices(stderr: &str) -> Vec<DshowDevice> {
     // 直前の行が機器だったか("Alternative name" をどの機器に付けるか)
     let mut last_is_device = false;
     for line in stderr.lines() {
-        // 行頭の "[dshow @ 000...] " / "[in#0 @ 000...] " を外す
-        let body = match line.strip_prefix('[').and_then(|r| r.split_once("] ")) {
-            Some((_, rest)) => rest.trim(),
-            None => line.trim(),
-        };
+        let body = log_body(line);
         if body.starts_with("DirectShow video devices") {
             section = Some(DshowKind::Video);
             last_is_device = false;
@@ -208,7 +213,7 @@ fn run_listing(cmd: &mut Command, timeout: Duration, cancelled: &dyn Fn() -> boo
             }
             Ok(None) if start.elapsed() >= timeout => {
                 break anyhow::anyhow!(
-                    "カメラの一覧を取得できませんでした({} 秒待っても ffmpeg が終わりません)",
+                    "カメラの一覧・形式を取得できませんでした({} 秒待っても ffmpeg が終わりません)",
                     timeout.as_secs()
                 );
             }
@@ -243,9 +248,129 @@ pub(super) fn resolve_dshow_device(spec: &str, cancelled: &dyn Fn() -> bool) -> 
     })
 }
 
+// ===== 映像の形式 =====
+
+/// `-list_options` の 1 行: ある形式で選べる大きさと fps の範囲
+#[derive(Debug, Clone, PartialEq)]
+struct DshowMode {
+    codec: (&'static str, String),
+    min: (u32, u32, f64),
+    max: (u32, u32, f64),
+}
+
+/// `ffmpeg -f dshow -list_options true -i video=...` の標準エラーを解析する。対象の行は次の形
+/// `  vcodec=mjpeg  min s=1280x720 fps=5 max s=1280x720 fps=30 (pc, bt470bg/bt709/unknown, center)`
+fn parse_dshow_modes(stderr: &str) -> Vec<DshowMode> {
+    // "s=1280x720 fps=5 ..." → (1280, 720, 5.0)
+    fn limit(text: &str) -> Option<(u32, u32, f64)> {
+        let mut words = text.split_whitespace();
+        let (w, h) = words.next()?.strip_prefix("s=")?.split_once('x')?;
+        let fps = words.next()?.strip_prefix("fps=")?;
+        Some((w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?))
+    }
+    let parse = |line: &str| {
+        let (codec, range) = log_body(line).split_once(" min ")?;
+        let (min, max) = range.split_once(" max ")?;
+        let (key, value) = codec.trim().split_once('=')?;
+        let option = match key {
+            "vcodec" => "-vcodec",
+            "pixel_format" => "-pixel_format",
+            _ => return None, // "unknown compression type" など、ffmpeg が扱えない形式
+        };
+        Some(DshowMode { codec: (option, value.to_string()), min: limit(min)?, max: limit(max)? })
+    };
+    stderr.lines().filter_map(parse).collect()
+}
+
+/// 選べる形式から、使うものを決める。純粋関数。
+/// 1920x1080 / 30fps があればそれ。無ければ「24fps 以上 → 3:2 に切った後の高さ(1080 まで)→ fps」の順に良いもの
+fn pick_format(modes: &[DshowMode]) -> CameraFormat {
+    const MIN_SMOOTH_FPS: f64 = 24.0;
+    let standard = CameraFormat::standard();
+    let has_fps = |m: &DshowMode| (m.min.2..=m.max.2).contains(&f64::from(super::CAMERA_FPS));
+    let covers_standard = |m: &DshowMode| {
+        (m.min.0..=m.max.0).contains(&standard.width) && (m.min.1..=m.max.1).contains(&standard.height)
+    };
+    if modes.iter().any(|m| covers_standard(m) && has_fps(m)) {
+        return standard;
+    }
+    let score = |m: &DshowMode| {
+        let (w, h, fps) = m.max;
+        let height = h.min(w * 2 / 3).min(standard.height);
+        // 同点なら、むだに大きくない方
+        (fps >= MIN_SMOOTH_FPS, height, fps.min(30.0).round() as u32, std::cmp::Reverse(w * h))
+    };
+    match modes.iter().filter(|m| m.max.0 > 0 && m.max.1 > 0).max_by_key(|m| score(m)) {
+        // 一覧を読めなかったときは、標準の形式のまま試す
+        None => standard,
+        // 30fps を選べないときは fps を指定せず、代わりに形式を固定してその既定の fps に任せる
+        // (29.97 などを指定しても、丸めの差で「対応していない」と断られることがあるため)
+        Some(m) => CameraFormat {
+            width: m.max.0,
+            height: m.max.1,
+            fps: has_fps(m).then_some(super::CAMERA_FPS),
+            codec: Some(m.codec.clone()),
+        },
+    }
+}
+
+/// Windows: カメラが対応する形式を調べて選ぶ。`name` は `resolve_dshow_device` の戻り値
+pub(super) fn choose_camera_format(name: &str, cancelled: &dyn Fn() -> bool) -> Result<CameraFormat> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-f", "dshow", "-list_options", "true", "-i"])
+        .arg(format!("video={name}"));
+    Ok(pick_format(&parse_dshow_modes(&run_listing(&mut cmd, LISTING_TIMEOUT, cancelled)?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MODES: &str = concat!(
+        "[dshow @ 01] DirectShow video device options (from video devices)\r\n",
+        "[dshow @ 01]  Pin \"キャプチャ\" (alternative pin name \"0\")\r\n",
+        "[dshow @ 01]   pixel_format=yuyv422  min s=640x480 fps=5 max s=640x480 fps=30\r\n",
+        "[dshow @ 01]   pixel_format=yuyv422  min s=1280x720 fps=5 max s=1280x720 fps=10\r\n",
+        "[dshow @ 01]   vcodec=mjpeg  min s=1280x720 fps=5 max s=1280x720 fps=30 (pc, bt470bg/bt709/unknown, center)\r\n",
+        "[dshow @ 01]   unknown compression type 0x30313050  min s=1920x1080 fps=5 max s=1920x1080 fps=30\r\n",
+        "video=cam: Immediate exit requested\r\n",
+    );
+
+    fn mode(codec: &str, w: u32, h: u32, min_fps: f64, max_fps: f64) -> DshowMode {
+        DshowMode { codec: ("-vcodec", codec.into()), min: (w, h, min_fps), max: (w, h, max_fps) }
+    }
+
+    #[test]
+    fn camera_modes_are_parsed_and_720p_mjpeg_wins() {
+        let modes = parse_dshow_modes(MODES);
+        assert_eq!(modes.len(), 3, "{modes:?}");
+        assert_eq!(modes[0].codec, ("-pixel_format", "yuyv422".to_string()));
+        assert_eq!(modes[2], mode("mjpeg", 1280, 720, 5.0, 30.0));
+        assert_eq!(
+            pick_format(&modes),
+            CameraFormat { width: 1280, height: 720, fps: Some(30), codec: Some(("-vcodec", "mjpeg".into())) }
+        );
+    }
+
+    #[test]
+    fn standard_format_is_kept_when_supported_or_unknown() {
+        let hd = mode("mjpeg", 1920, 1080, 5.0, 30.0);
+        assert_eq!(pick_format(&[mode("h264", 3840, 2160, 30.0, 30.0), hd]), CameraFormat::standard());
+        assert_eq!(pick_format(&[]), CameraFormat::standard());
+        // 大きさに幅があるカメラ(仮想カメラなど)
+        let range = DshowMode { codec: ("-pixel_format", "nv12".into()), min: (320, 240, 1.0), max: (4096, 2304, 60.0) };
+        assert_eq!(pick_format(&[range]), CameraFormat::standard());
+    }
+
+    #[test]
+    fn slow_full_hd_loses_to_smooth_720p_and_odd_fps_is_left_to_the_camera() {
+        let slow = mode("raw", 1920, 1080, 5.0, 5.0);
+        assert_eq!(pick_format(&[slow.clone(), mode("mjpeg", 1280, 720, 30.0, 30.0)]).height, 720);
+        assert_eq!(pick_format(&[slow]).height, 1080); // それしか無ければ使う
+        let ntsc = pick_format(&[mode("mjpeg", 1920, 1080, 29.97, 29.97)]);
+        assert_eq!((ntsc.height, ntsc.fps), (1080, None));
+        assert_eq!(ntsc.codec, Some(("-vcodec", "mjpeg".into())));
+    }
 
     const NEW_FORMAT: &str = concat!(
         "[dshow @ 000001] \"Integrated Camera\" (video)\r\n",
@@ -281,7 +406,7 @@ mod tests {
         let e = run_listing(&mut cmd, Duration::from_secs(20), &|| true).unwrap_err();
         assert!(e.downcast_ref::<StopRequested>().is_some(), "{e}");
         let e = run_listing(&mut cmd, Duration::from_millis(50), &|| false).unwrap_err();
-        assert!(e.to_string().contains("一覧を取得できません"), "{e}");
+        assert!(e.to_string().contains("取得できません"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
         // 非 0 で終わっても標準エラーを返す
         let mut cmd = Command::new("sh");

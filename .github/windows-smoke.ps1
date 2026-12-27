@@ -16,13 +16,13 @@ $env:ATTENTION_DATA_DIR = $data
 $env:ATTENTION_APP_DEBUG = "1"
 $env:ATTENTION_APP_MODE = "capture"
 $env:ATTENTION_APP_VIDEO = $env:ENGINE_JSON_VIDEO
-$env:ATTENTION_APP_CAPTURE_SCRIPT = "record:6,stop:14,accept:20,accept_yes:21"
-$env:ATTENTION_APP_QUIT_AFTER = "26"
+$env:ATTENTION_APP_CAPTURE_SCRIPT = "record:6,stop:14,accept:30,accept_yes:31"
+$env:ATTENTION_APP_QUIT_AFTER = "36"
 $app = Start-Process $exe -PassThru -RedirectStandardError smoke/app.log -RedirectStandardOutput smoke/app.out
 $null = $app.Handle # これが無いと ExitCode を後から読めない
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-foreach ($at in 5, 12, 19, 24) {
+foreach ($at in 5, 12, 29, 34) {
     $wait = $at - ((Get-Date) - $app.StartTime).TotalSeconds
     if ($wait -gt 0) { Start-Sleep -Seconds $wait }
     $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds

@@ -865,6 +865,7 @@ impl LiveApp {
             .child(
                 // モード切替(待機中だけ押せる)
                 h_flex()
+                    .flex_wrap() // 幅が足りないとき、右の説明が隣の列の下に隠れないように折り返す
                     .gap_3()
                     .items_center()
                     .child(div().text_size(px(16.)).child("モード"))

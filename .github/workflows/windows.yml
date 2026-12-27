@@ -91,6 +91,9 @@ jobs:
       - name: アプリを起動して撮影を通す
         shell: pwsh
         run: ./.github/windows-smoke.ps1
+      - name: カメラ入力を通す(仮想カメラ)
+        shell: pwsh
+        run: ./.github/windows-camera.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,0 +1,101 @@
+# Windows でデスクトップアプリを動かす手順
+
+**デスクトップアプリと、今回の Windows 対応(エンジンのカメラ指定などを含む)は、Windows 実機では未確認です。**
+この手順は、コードと依存クレート(gpui 0.2.2 の `build.rs` など)を読んで書いたもので、Mac から Windows 向けの型検査をしただけです。
+アプリのビルド(リンク)、起動、表示、カメラは一度も試していません(`pose_extractor` は今回の変更より前の版なら、
+2026-10-14 に Windows でビルドと build-dict が動いています)。違っていたら、この文書を実機の結果で直してください。
+
+## 必要なもの
+
+- Rust(`stable-x86_64-pc-windows-msvc`)。gpui 0.2.2 は edition 2024 なので新しい版が要る(`rustup update` しておく)
+- Visual Studio Build Tools の「C++ によるデスクトップ開発」と Windows SDK
+  - SDK の `rc.exe`: gpui がマニフェストを埋め込むのに使う
+  - SDK の `fxc.exe`: gpui が **release ビルドで**シェーダをコンパイルするのに使う
+- git
+- ffmpeg と ffprobe(`PATH` に入れる。エンジンが子プロセスとして起動する)
+
+gpui が `fxc.exe` を探す順番は、環境変数 `GPUI_FXC_PATH` → `where.exe fxc.exe` → SDK 10.0.26100.0 の既定の場所です。
+「Failed to find fxc.exe」や fxc の起動失敗が出たら、場所を明示します(版の番号は手元のものに合わせる)。
+
+```powershell
+$env:GPUI_FXC_PATH = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
+```
+
+## Mac から持ってくるファイル(git に入っていない)
+
+置き場所はリポジトリの直下からの相対パスです。Mac と同じ場所に置きます。
+
+| ファイル | 用途 |
+|---|---|
+| `pose_extractor/models/palm_detection_mediapipe.onnx` | 手の検出 |
+| `pose_extractor/models/handpose_estimation_mediapipe.onnx` | 手のランドマーク |
+| `transformer_burn/models/rec_t10_full/`(中身すべて) | 認識モデル |
+| `transformer_burn/data/raw_jsl/words.tsv` | 日本語の語名の表示、撮影ガイドのお題 |
+| `pose_extractor/Cargo.lock`(任意) | 依存の版を Mac とそろえる |
+
+- ONNX と認識モデルは、`lan_handoff` の `onnx` / `rec-model` プリセットで渡せます。
+- `words.tsv` と `Cargo.lock` は `--path` で 1 ファイルずつ指定します。`raw-jsl` プリセットは顔が写った撮影動画の全量なので、ここでは使いません。
+- `rec_t10_full` の `preprocess.json` は `full-frame` なので、人物検出と BlazePose の ONNX は要りません。
+- `desktop/Cargo.lock` は git に入っています。
+- pose dict は要りません(dict は Mac だけで作る決まりです。Windows では build-dict で作らない)。
+
+## ビルドと起動(PowerShell)
+
+先にエンジン(`pose_extractor`)を release でビルドし、次に画面(`desktop`)をビルドします。
+
+```powershell
+cd <リポジトリ>\pose_extractor
+cargo build --release
+
+cd <リポジトリ>\desktop
+cargo test --locked
+cargo run --release --locked
+```
+
+- 画面は `pose_extractor\target\release\pose-extract.exe` を起動します。
+- リポジトリをビルド後に移動した場合は、`$env:ATTENTION_ROOT = "<リポジトリ>"` を指定します。
+- 終了はウィンドウを閉じるか `Ctrl+Q` です。
+
+## カメラの選び方
+
+既定は番号 `0` です。別のカメラを使うときは、環境変数 `ATTENTION_CAMERA_DEVICE` に番号かデバイス名を指定します。
+
+```powershell
+ffmpeg -hide_banner -list_devices true -f dshow -i dummy   # デバイス名の一覧
+$env:ATTENTION_CAMERA_DEVICE = "HD Pro Webcam C920"        # 名前は一覧に出たとおりに
+cargo run --release --locked
+```
+
+番号は、映像デバイスを一覧の順に 0 から数えたもので、エンジンが DirectShow のデバイス名に置き換えます。
+同じ名前のカメラが複数あるときは、番号か、一覧の "Alternative name" で指定します。
+
+カメラが使えないときは、Windows の「設定 > プライバシーとセキュリティ > カメラ」で、
+デスクトップアプリのカメラ利用が許可されているかを確かめます。
+
+## 止め方の違い(Mac との差)
+
+- Windows には SIGTERM が無いので、エンジンが 5 秒で終わらなければ、ffmpeg ごと強制終了します(Job Object)。
+- アプリが異常終了した場合は、エンジンと ffmpeg がその場で強制終了されます。
+  撮影中だと、一時録画が `%TEMP%\attention-capture-<番号>\` に残る可能性があります(顔が写る)。
+  エンジンは次に撮影を始めるときに、終了済みプロセスの一時録画を掃除します。それまで残したくなければ手で消します。
+
+## 実機確認チェックリスト
+
+- [ ] `cargo build --release`(両方)と `desktop` の `cargo test --locked` が通る
+- [ ] アプリが起動する。起動直後やモード切り替えで落ちない(スタック不足なら `STATUS_STACK_OVERFLOW` で終わる)
+- [ ] 日本語が化けずに表示される(`$env:ATTENTION_APP_DEBUG = "1"` でフォントの診断が出る)
+- [ ] 余分な黒いコンソール窓が出ない(エンジン、ffmpeg)
+- [ ] カメラの利用が許可され、映像が出る(左右が鏡像になっている)
+- [ ] 手の骨格が重なり、認識結果が出る
+- [ ] クイズが進み、判定される
+- [ ] 撮影(録画)ができる。**試すときは本物の番号と混ざらないように**、`words.tsv` を写した空のフォルダを
+      `$env:ATTENTION_DATA_DIR` に指定する
+- [ ] 停止ボタンの後と、アプリ終了の後に `ffmpeg.exe` と `pose-extract.exe` が残らない
+      (`Get-Process ffmpeg, pose-extract -ErrorAction SilentlyContinue`)
+- [ ] タスクマネージャーでアプリを強制終了しても、上の 2 つが残らない
+- [ ] カメラが 1920x1080 30fps に対応していない場合の見え方を確かめる。エンジンはこの設定で ffmpeg を開くので、
+      映像が出ずにエラーになると予想されます(何が画面に出るかは未確認)。対応する形式は
+      `ffmpeg -f dshow -list_options true -i video="<デバイス名>"` で調べられます
+- [ ] Ctrl+Q で終了する
+
+このアプリを `cargo run` ではなく `.exe` のダブルクリックで起動すると、アプリ用のコンソール窓が 1 つ出ます(現状の仕様)。

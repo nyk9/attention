@@ -1589,6 +1589,25 @@ fn history_row(r: &Recognized) -> impl IntoElement {
         }))
 }
 
+/// 画面に収まるよう窓を縮める(Windows 用)。拡大率 150% のフル HD は論理サイズが 1280x720 しかなく、
+/// 既定の高さ 800 のまま中央に置くと、タイトルバーと閉じるボタンが画面の外に出るため。
+/// 上下に 48 ずつ、タスクバーと枠の分を空ける
+fn fit_window_size(want: gpui::Size<gpui::Pixels>, display: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
+    size(want.width.min(display.width), want.height.min(display.height - px(96.)))
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::*;
+
+    #[test]
+    fn window_fits_the_display() {
+        let want = size(px(1240.), px(800.));
+        assert_eq!(fit_window_size(want, size(px(1920.), px(1080.))), want);
+        assert_eq!(fit_window_size(want, size(px(1280.), px(720.))), size(px(1240.), px(624.)));
+    }
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
         // gpui-component の部品を使う前に必ず呼ぶ
@@ -1624,7 +1643,13 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        let mut window_size = size(px(1240.), px(800.));
+        if cfg!(windows) {
+            if let Some(display) = cx.primary_display() {
+                window_size = fit_window_size(window_size, display.bounds().size);
+            }
+        }
+        let bounds = Bounds::centered(None, window_size, cx);
         let window = cx
             .open_window(
                 WindowOptions {

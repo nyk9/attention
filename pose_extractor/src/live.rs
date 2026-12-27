@@ -34,7 +34,7 @@ use dialoguer::{theme::ColorfulTheme, Input, Select};
 use ndarray::Array3;
 use ort::session::Session;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -324,11 +324,12 @@ fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
 }
 
 /// この OS 用のカメラ引数。Windows では番号を名前に直すために ffmpeg で一覧を取ることがある(失敗しうる)
-fn camera_ffmpeg_args(device: &str) -> Result<Vec<String>> {
+/// `cancelled` が true を返したら(終了要求)、一覧を待たずに `StopRequested` で引き返す
+fn camera_ffmpeg_args(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>> {
     let api = CameraApi::current();
     Ok(match api {
         CameraApi::AvFoundation => camera_ffmpeg_args_for(api, device),
-        CameraApi::Dshow => camera_ffmpeg_args_for(api, &dshow::resolve_dshow_device(device)?),
+        CameraApi::Dshow => camera_ffmpeg_args_for(api, &dshow::resolve_dshow_device(device, cancelled)?),
     })
 }
 
@@ -387,6 +388,42 @@ fn spawn_frame_reader(
     })
 }
 
+/// ffmpeg の標準エラーを読み続け、末尾の数行だけ覚えておく。
+///
+/// 読まずに放置すると、メッセージがパイプの容量(64KB ほど)まで溜まった時点で ffmpeg が書き込みで止まり、
+/// エラーも出ずに映像が固まる。長く動かすカメラでは、動いている間ずっと読む必要がある
+struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl StderrTail {
+    const KEEP: usize = 20;
+
+    fn spawn(stderr: impl Read + Send + 'static) -> Self {
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let shared = Arc::clone(&lines);
+        let reader = std::thread::spawn(move || {
+            // UTF-8 でない行が来ても読み続ける
+            for raw in std::io::BufReader::new(stderr).split(b'\n').map_while(|l| l.ok()) {
+                let mut l = lock(&shared);
+                l.push_back(String::from_utf8_lossy(&raw).trim_end().to_string());
+                if l.len() > Self::KEEP {
+                    l.pop_front();
+                }
+            }
+        });
+        Self { lines, reader }
+    }
+
+    /// ffmpeg が終わった後に呼ぶ: 最後まで読み切って、末尾の行を返す
+    fn finish(self) -> String {
+        let _ = self.reader.join();
+        let lines: Vec<String> = lock(&self.lines).iter().cloned().collect();
+        lines.join("\n").trim().to_string()
+    }
+}
+
 /// カメラ(ffmpeg の avfoundation / dshow)を入力元にする。
 ///
 /// 1 フレームは 1620x1080x3 = 約 5.2MB で、30fps だと約 157MB/s が流れる。推論はそれより
@@ -399,6 +436,7 @@ fn spawn_frame_reader(
 /// - `Condvar` = 「新しいフレームが来たよ」と待っている側を起こす仕組み
 struct CameraSource {
     child: Child,
+    stderr: Option<StderrTail>,
     shared: Arc<(Mutex<LatestSlot>, Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
     start: Instant,
@@ -412,9 +450,10 @@ struct CameraSource {
 
 impl CameraSource {
     /// 注意: ここで**カメラが起動する**(初回はターミナルアプリにカメラ権限のダイアログが出る)
-    fn open(device: &str) -> Result<Self> {
+    /// `cancelled` は終了要求が来ているか(カメラの一覧を取っている間に見る)
+    fn open(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Self> {
         let mut child = Command::new("ffmpeg")
-            .args(camera_ffmpeg_args(device)?)
+            .args(camera_ffmpeg_args(device, cancelled)?)
             // 端末の標準入力を引き継がせない(-nostdin と二重で、キー入力を奪われないようにする)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -422,6 +461,7 @@ impl CameraSource {
             .spawn()
             .context("Failed to spawn ffmpeg (camera)")?;
         let stdout = child.stdout.take().context("ffmpeg stdout not piped")?;
+        let stderr = child.stderr.take().map(StderrTail::spawn);
         let (width, height) = (CAMERA_CROP_W as usize, CAMERA_CAPTURE_H as usize);
         let start = Instant::now();
         let shared = Arc::new((
@@ -438,6 +478,7 @@ impl CameraSource {
 
         Ok(Self {
             child,
+            stderr,
             shared,
             reader: Some(reader),
             start,
@@ -461,11 +502,7 @@ impl CameraSource {
             f();
         }
         let _ = self.child.wait();
-        let mut msg = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut msg);
-        }
-        let msg = msg.trim().to_string();
+        let msg = self.stderr.take().map(StderrTail::finish).unwrap_or_default();
         if msg.is_empty() {
             "(ffmpeg からのメッセージなし)".into()
         } else {
@@ -1742,7 +1779,7 @@ pub fn live_wizard(theme: &ColorfulTheme) -> Result<()> {
                      拒否した場合は システム設定 → プライバシーとセキュリティ → カメラ で許可)。"
                 );
             }
-            let mut source = CameraSource::open(device.trim())?;
+            let mut source = CameraSource::open(device.trim(), &|| false)?;
             println!("{}\n(カメラ映像・特徴量は保存しません)\n", camera_usage(mode));
             let mut keys = StdinKeys::spawn();
             let mut segmenter = make_segmenter(mode);
@@ -1878,6 +1915,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // パイプの容量(64KB)を超えるメッセージが出ても、書く側を止めずに読み切り、末尾だけ残す
+    #[test]
+    fn stderr_tail_drains_more_than_a_pipe_and_keeps_the_last_lines() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let tail = StderrTail::spawn(reader);
+        for i in 0..1000 {
+            writeln!(writer, "{i:04} {}", "x".repeat(300)).unwrap();
+        }
+        writer.write_all(b"\xff last error\r\n").unwrap();
+        drop(writer);
+        let text = tail.finish();
+        assert_eq!(text.lines().count(), StderrTail::KEEP);
+        assert!(text.ends_with("last error"), "{text}");
+    }
+
     // ffmpeg が自分から止まって failure_reason が回収するとき、回収の前に before_reap が呼ばれる
     // (json_engine が PID の登録を外す。回収済みの PID に kill が飛ばないようにするため)。
     // カメラは開かず、`sleep` を ffmpeg の代わりの子プロセスにする
@@ -1899,6 +1951,7 @@ mod tests {
         let start = Instant::now();
         let mut cam = CameraSource {
             child,
+            stderr: None,
             // ffmpeg が止まったあとの状態(フレーム無し・closed)
             shared: Arc::new((
                 Mutex::new(LatestSlot {

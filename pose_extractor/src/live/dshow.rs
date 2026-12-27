@@ -9,8 +9,14 @@
 //!   名前では指定できないので、一覧の "Alternative name"(ffmpeg が ':' を '_' に置き換えて出すので安全)を使う
 //! - 同じ名前のカメラが複数あるとき、名前指定では 1 台目しか選べない。Alternative name なら区別できる
 
+use super::json_engine::StopRequested;
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// 一覧の取得を待つ上限。調子の悪いドライバで返ってこないとき、無限に待たないため
+const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一覧の 1 台が何の機器か
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,19 +182,55 @@ pub(super) fn pick_dshow_device(
     })
 }
 
+/// 一覧のコマンドを実行し、標準エラーの全文を返す。終了要求(`cancelled`)か時間切れなら、止めて引き返す
+fn run_listing(cmd: &mut Command, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn ffmpeg (dshow のデバイス一覧)")?;
+    let mut stderr = child.stderr.take().context("ffmpeg stderr not piped")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    let failure = loop {
+        if cancelled() {
+            break StopRequested.into();
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let buf = reader.join().unwrap_or_default();
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) if start.elapsed() >= timeout => {
+                break anyhow::anyhow!(
+                    "カメラの一覧を取得できませんでした({} 秒待っても ffmpeg が終わりません)",
+                    timeout.as_secs()
+                );
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => break e.into(),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(failure)
+}
+
 /// Windows: 利用者の指定をカメラの名前にする。必要なときだけ ffmpeg で一覧を取る(映像は開かない)
-pub(super) fn resolve_dshow_device(spec: &str) -> Result<String> {
+pub(super) fn resolve_dshow_device(spec: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     if !needs_listing(spec) {
         return pick_dshow_device(spec, &[]).map_err(anyhow::Error::msg);
     }
     // このコマンドは一覧を出したあと「dummy は開けない」で**非 0 で終わるのが正常**なので、終了コードは見ない。
     // 一覧は標準エラーに info レベルで出る(-loglevel error を付けると消える)
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
-        .stdin(Stdio::null())
-        .output()
-        .context("Failed to spawn ffmpeg (dshow のデバイス一覧)")?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"]);
+    let stderr = run_listing(&mut cmd, LISTING_TIMEOUT, cancelled)?;
     let devices = parse_dshow_devices(&stderr);
     pick_dshow_device(spec, &devices).map_err(|mut msg| {
         // 1 台も読めないときは、ffmpeg の出力そのものが手がかりになる
@@ -228,6 +270,24 @@ mod tests {
         "[dshow @ 01]     Alternative name \"@device_cm_mic\"\n",
         "dummy: Immediate exit requested\n",
     );
+
+    // 一覧が返ってこなくても、終了要求か時間切れで引き返す(`sleep` を ffmpeg の代わりにする)
+    #[cfg(unix)]
+    #[test]
+    fn listing_stops_on_cancel_and_timeout() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let e = run_listing(&mut cmd, Duration::from_secs(20), &|| true).unwrap_err();
+        assert!(e.downcast_ref::<StopRequested>().is_some(), "{e}");
+        let e = run_listing(&mut cmd, Duration::from_millis(50), &|| false).unwrap_err();
+        assert!(e.to_string().contains("一覧を取得できません"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // 非 0 で終わっても標準エラーを返す
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo listed >&2; exit 1"]);
+        assert_eq!(run_listing(&mut cmd, Duration::from_secs(20), &|| false).unwrap(), "listed\n");
+    }
 
     #[test]
     fn parses_suffix_format() {

@@ -8,7 +8,9 @@ name = "pose-extract"
 path = "src/main.rs"
 
 [dependencies]
-ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+# 版を固定する(=)。Cargo.lock は git に入っていないので、固定しないと新しい rc が選ばれ、API の変更で
+# ビルドできない(2.0.0-rc.15 で確認)
+ort = { version = "=2.0.0-rc.12", features = ["download-binaries"] }
 ndarray = "0.16"
 image = "0.25"
 dialoguer = "0.11"

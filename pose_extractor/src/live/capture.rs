@@ -405,6 +405,7 @@ fn spawn_capture_reader(
 /// ffmpeg(カメラ / 動画ファイル)を入力元にする。`CameraSource` と同じ作りに、録画への分岐と到着時刻の記録を足したもの
 struct FfmpegInput {
     child: Child,
+    stderr: Option<StderrTail>,
     shared: Arc<(Mutex<LatestSlot>, Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
     start: Instant,
@@ -425,6 +426,7 @@ impl FfmpegInput {
             .spawn()
             .with_context(|| format!("Failed to spawn ffmpeg ({what})"))?;
         let stdout = child.stdout.take().context("ffmpeg stdout not piped")?;
+        let stderr = child.stderr.take().map(StderrTail::spawn);
         let start = Instant::now();
         let shared = Arc::new((
             Mutex::new(LatestSlot {
@@ -448,6 +450,7 @@ impl FfmpegInput {
         );
         Ok(Self {
             child,
+            stderr,
             shared,
             reader: Some(reader),
             start,
@@ -460,9 +463,9 @@ impl FfmpegInput {
     }
 
     /// 注意: ここで**カメラが起動する**
-    fn open_camera(device: &str) -> Result<Self> {
+    fn open_camera(device: &str, cancelled: &dyn Fn() -> bool) -> Result<Self> {
         Self::spawn(
-            camera_ffmpeg_args(device)?,
+            camera_ffmpeg_args(device, cancelled)?,
             CAMERA_CROP_W as usize,
             CAMERA_CAPTURE_H as usize,
             "camera",
@@ -484,11 +487,7 @@ impl FfmpegInput {
         let _ = self.child.kill();
         clear_child_pid();
         let _ = self.child.wait();
-        let mut msg = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut msg);
-        }
-        let msg = msg.trim().to_string();
+        let msg = self.stderr.take().map(StderrTail::finish).unwrap_or_default();
         if msg.is_empty() {
             "(ffmpeg からのメッセージなし)".into()
         } else {
@@ -1892,7 +1891,7 @@ fn build_real(start: &StartCmd, stop: &StopFlag, roi: PalmRoiMode) -> Result<Cap
                 anyhow::bail!("camera の device が空です");
             }
             // 注意: ここでカメラが起動する
-            let cam = FfmpegInput::open_camera(&device)?;
+            let cam = FfmpegInput::open_camera(&device, &|| stop.is_set())?;
             register_child_pid(cam.child.id());
             if stop.is_set() {
                 super::json_engine::kill_registered_child();

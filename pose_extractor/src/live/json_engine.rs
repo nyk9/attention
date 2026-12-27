@@ -1316,7 +1316,7 @@ fn build_real(start: &StartCmd, stop: &StopFlag, emitter: &Emitter) -> Result<Bu
                 anyhow::bail!("camera の device が空です");
             }
             // 注意: ここでカメラが起動する
-            let mut cam = CameraSource::open(&device)?;
+            let mut cam = CameraSource::open(&device, &|| stop.is_set())?;
             register_child_pid(cam.child.id());
             // ffmpeg が自分から止まって `failure_reason` が回収するときは、回収の前に PID の登録を外す
             // (回収済みの PID に監視スレッドが kill を送らないように)
@@ -1605,21 +1605,25 @@ pub(super) fn kill_registered_child() {
             }
         }
         #[cfg(windows)]
-        {
-            // SAFETY: まだ回収(wait)されていない子プロセスの PID(`Child` がハンドルを持っている間、
-            // PID は使い回されない)。開けたハンドルはここで必ず閉じる
-            unsafe {
-                let h = sys::OpenProcess(sys::PROCESS_TERMINATE, 0, pid);
-                if !h.is_null() {
-                    if sys::TerminateProcess(h, 1) == 0 {
-                        eprintln!(
-                            "警告: ffmpeg を停止できませんでした: {}",
-                            std::io::Error::last_os_error()
-                        );
-                    }
-                    sys::CloseHandle(h);
-                }
+        terminate_pid(pid);
+    }
+}
+
+/// その PID のプロセスを強制終了する。まだ回収(wait)していない子プロセスの PID だけを渡すこと
+/// (`Child` がハンドルを持っている間、PID は使い回されない)
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    // SAFETY: OpenProcess / TerminateProcess は PID とハンドルだけを受け取る。開けたハンドルはここで必ず閉じる
+    unsafe {
+        let h = sys::OpenProcess(sys::PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            if sys::TerminateProcess(h, 1) == 0 {
+                eprintln!(
+                    "警告: ffmpeg を停止できませんでした: {}",
+                    std::io::Error::last_os_error()
+                );
             }
+            sys::CloseHandle(h);
         }
     }
 }
@@ -3286,7 +3290,7 @@ mod tests {
             }
         }
         let videos: Vec<PathBuf> = match std::env::var("ENGINE_JSON_VIDEOS") {
-            Ok(v) => v.split(':').map(PathBuf::from).collect(),
+            Ok(v) => std::env::split_paths(&v).collect(),
             Err(_) => crate::tests::sample_raw_jsl_takes(2),
         };
         if videos.is_empty() {
@@ -3410,11 +3414,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn kill_registered_child_terminates_the_registered_process() {
+    fn terminate_pid_stops_the_process() {
+        // 共有の CHILD_PID は、並列に走る他のテストが消すことがあるので使わない
         let mut child = long_running_child();
-        register_child_pid(child.id());
-        kill_registered_child();
-        clear_child_pid();
+        terminate_pid(child.id());
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(1), "TerminateProcess に渡した終了コード");
     }

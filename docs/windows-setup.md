@@ -13,6 +13,8 @@
   - SDK の `fxc.exe`: gpui が **release ビルドで**シェーダをコンパイルするのに使う
 - git
 - ffmpeg と ffprobe(`PATH` に入れる。エンジンが子プロセスとして起動する)
+  - `(Get-Command ffmpeg).Source` で場所を確かめる。Chocolatey などの中継用 exe だと、停止しても本体が残る可能性がある(未確認)。
+    その場合は、ffmpeg 本体のある `bin` フォルダを `PATH` の先頭に置く
 
 gpui が `fxc.exe` を探す順番は、環境変数 `GPUI_FXC_PATH` → `where.exe fxc.exe` → SDK 10.0.26100.0 の既定の場所です。
 「Failed to find fxc.exe」や fxc の起動失敗が出たら、場所を明示します(版の番号は手元のものに合わせる)。
@@ -31,7 +33,7 @@ $env:GPUI_FXC_PATH = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x6
 | `pose_extractor/models/handpose_estimation_mediapipe.onnx` | 手のランドマーク |
 | `transformer_burn/models/rec_t10_full/`(中身すべて) | 認識モデル |
 | `transformer_burn/data/raw_jsl/words.tsv` | 日本語の語名の表示、撮影ガイドのお題 |
-| `pose_extractor/Cargo.lock`(任意) | 依存の版を Mac とそろえる |
+| `pose_extractor/Cargo.lock`(推奨) | 依存の版を Mac とそろえる(無いと新しい版が選ばれる。`ort` だけは `Cargo.toml` で固定済み) |
 
 - ONNX と認識モデルは、`lan_handoff` の `onnx` / `rec-model` プリセットで渡せます。
 - `words.tsv` と `Cargo.lock` は `--path` で 1 ファイルずつ指定します。`raw-jsl` プリセットは顔が写った撮影動画の全量なので、ここでは使いません。
@@ -83,6 +85,7 @@ cargo run --release --locked
 
 - [ ] `cargo build --release`(両方)と `desktop` の `cargo test --locked` が通る
 - [ ] アプリが起動する。起動直後やモード切り替えで落ちない(スタック不足なら `STATUS_STACK_OVERFLOW` で終わる)
+- [ ] 窓が画面に収まり、画面の部品が切れていない(拡大率 125% / 150% でも)
 - [ ] 日本語が化けずに表示される(`$env:ATTENTION_APP_DEBUG = "1"` でフォントの診断が出る)
 - [ ] 余分な黒いコンソール窓が出ない(エンジン、ffmpeg)
 - [ ] カメラの利用が許可され、映像が出る(左右が鏡像になっている)

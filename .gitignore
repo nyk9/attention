@@ -41,3 +41,9 @@ transformer_burn/tests/temp_checkpoint_test*/
 # 1.0 前の gpui の版を固定するため、ここだけ Cargo.lock を追跡する(上の Cargo.lock の無視を打ち消す)
 desktop/target/
 !desktop/Cargo.lock
+
+# web_probe: スマホ検証ページ。依存、証明書の鍵、顔が写ったフレーム、計測結果は追跡しない
+web_probe/node_modules/
+web_probe/.cert/
+web_probe/reference/
+web_probe/results/

@@ -1,0 +1,14 @@
+{
+  "name": "attention-web-probe",
+  "private": true,
+  "type": "module",
+  "description": "スマホのブラウザで手検出が実用速度で動くかを測る検証ページ",
+  "scripts": {
+    "start": "node server.mjs",
+    "reference": "node make_reference.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "1.31.1",
+    "qrcode-terminal": "0.12.0"
+  }
+}

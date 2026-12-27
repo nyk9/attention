@@ -22,11 +22,17 @@
 //! そのため (1) 通常終了では `quit` を送って標準入力を閉じる、(2) アプリが異常終了しても
 //! OS がパイプを閉じるのでエンジンが自分で後始末する、(3) それでも終わらなければ SIGTERM、最後に kill。
 //!
+//! Windows には SIGTERM が無いので、(3) は Job Object(`winjob.rs`)ごとの強制終了になる。
+//! エンジンと ffmpeg を同じ Job に入れてあるので、ffmpeg も一緒に止まる。アプリが異常終了したときは
+//! OS が Job を閉じ、エンジンの後始末を待たずに両方が強制終了される。
+//!
 //! 映像・特徴量・プレビュー画像は、メモリ上でのみ扱いディスクには一切書かない。
 
 use crate::capture_guide::{self, edge::EdgeStatus, HandSample};
 use crate::overlay;
 use crate::protocol::{parse_event, Command, EngineEvent};
+#[cfg(windows)]
+use crate::winjob::JobObject;
 use gpui::RenderImage;
 use image::Frame;
 use smallvec::SmallVec;
@@ -75,13 +81,41 @@ pub fn main_checkout_from_common_dir(output: &str, cwd: &Path) -> Option<PathBuf
     let p = Path::new(line);
     let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
     // 相対形でも `..` を含まないよう正規化する(失敗したら素のまま)
-    let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let abs = std::fs::canonicalize(&abs).map(strip_verbatim).unwrap_or(abs);
     abs.parent().map(Path::to_path_buf)
+}
+
+/// Windows の `canonicalize` は `\\?\C:\...` の形(verbatim パス)を返す。この形は ffmpeg などが扱えず、
+/// 通常の形のパスとの比較でも別物になるので、普通の形に戻す。他の OS のパスはそのまま返る
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else { return p };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        // ドライブ文字(`C:`)で始まるものだけ戻す。ほかの特殊な形はそのまま
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// 子プロセスを起動するときに、黒いコンソール窓を出さない(Windows のみ。他の OS では何もしない)
+fn hide_console_window(cmd: &mut Proc) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// 実際に git を呼んで、git worktree の本体チェックアウトのルートを探す(読み取り系の `rev-parse` のみ。失敗は None)
 pub fn find_main_checkout(repo_root: &Path) -> Option<PathBuf> {
-    let out = Proc::new("git").args(["rev-parse", "--git-common-dir"]).current_dir(repo_root).output().ok()?;
+    let mut git = Proc::new("git");
+    git.args(["rev-parse", "--git-common-dir"]).current_dir(repo_root);
+    hide_console_window(&mut git);
+    let out = git.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -99,14 +133,20 @@ pub fn resolve_root(env_root: Option<&str>, manifest_dir: &Path) -> PathBuf {
 /// ルートからエンジンの場所を決める。バイナリが無ければ、次に何をすればよいかを日本語で返す
 pub fn locate_in(root: &Path) -> Result<EngineLocation, String> {
     let cwd = root.join("pose_extractor");
-    let bin = cwd.join("target/release/pose-extract");
+    // EXE_SUFFIX は Windows では ".exe"、Mac / Linux では空
+    let bin = cwd.join("target").join("release").join(format!("pose-extract{}", std::env::consts::EXE_SUFFIX));
     if !bin.is_file() {
+        // 古い PowerShell は `&&` を使えないので、Windows では 2 行に分ける
+        let build = if cfg!(windows) {
+            format!("cd \"{}\"\ncargo build --release", cwd.display())
+        } else {
+            format!("cd {} && cargo build --release", cwd.display())
+        };
         return Err(format!(
             "認識エンジンが見つかりません: {}\n\
              先に次のコマンドでビルドしてください。\n\
-             cd {} && cargo build --release",
-            bin.display(),
-            cwd.display()
+             {build}",
+            bin.display()
         ));
     }
     Ok(EngineLocation { root: root.to_path_buf(), cwd, bin })
@@ -116,6 +156,16 @@ pub fn locate() -> Result<EngineLocation, String> {
     let env_root = std::env::var("ATTENTION_ROOT").ok();
     let root = resolve_root(env_root.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
     locate_in(&root)
+}
+
+// ===== カメラの指定 =====
+
+/// カメラを指定する環境変数(番号または名前)。Windows では番号をエンジンがデバイス名に解決する
+pub const CAMERA_DEVICE_ENV: &str = "ATTENTION_CAMERA_DEVICE";
+
+/// エンジンに渡すカメラの指定を決める。環境変数の値があればそれ(前後の空白は除く)、無い・空なら "0"
+pub fn camera_device(env_value: Option<&str>) -> String {
+    env_value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0").to_string()
 }
 
 // ===== Inbox =====
@@ -221,28 +271,83 @@ pub type AppInbox = Inbox<Arc<RenderImage>>;
 
 // ===== 子プロセスの待ち・止め =====
 
-/// 終了を待つ。`term_after` を過ぎても動いていれば SIGTERM、さらに `kill_after` 過ぎたら kill
-fn wait_or_kill(child: &Mutex<Child>, term_after: Duration, kill_after: Duration) -> Option<ExitStatus> {
+/// エンジンのプロセス。Windows では、エンジンと ffmpeg をまとめて止めるための Job も一緒に持つ
+struct EngineProc {
+    child: Child,
+    /// 作成に失敗したときは None(その場合はエンジンだけを kill する)
+    #[cfg(windows)]
+    job: Option<JobObject>,
+}
+
+impl EngineProc {
+    fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = JobObject::assign_new(&child)
+            .map_err(|e| eprintln!("[engine] Job Object を作れません(起動は続けます): {e}"))
+            .ok();
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    /// 終了していれば終了状態を返す。Windows では、残った孫プロセス(ffmpeg)もここで止める
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let st = self.child.try_wait()?;
+        #[cfg(windows)]
+        if st.is_some() {
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
+        }
+        Ok(st)
+    }
+
+    /// 強制終了して回収する
+    fn force_kill(&mut self) -> Option<ExitStatus> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        // Job が無いとき(と Unix)はここで止める。既に終了していればエラーになるだけ
+        let _ = self.child.kill();
+        self.child.wait().ok()
+    }
+}
+
+/// 終了を待つ。`term_after` を過ぎても動いていれば SIGTERM、さらに `kill_after` 過ぎたら kill。
+///
+/// Windows には SIGTERM が無い。穏やかに止める合図(quit と標準入力の EOF)は呼ぶ前に送ってあるので、
+/// `term_after` では何もせず、`term_after + kill_after`(猶予の合計は Unix と同じ)で強制終了する
+fn wait_or_kill(proc: &Mutex<EngineProc>, term_after: Duration, kill_after: Duration) -> Option<ExitStatus> {
     let start = Instant::now();
+    #[cfg(unix)]
     let mut termed = false;
     loop {
         {
-            let Ok(mut c) = child.lock() else { return None };
-            match c.try_wait() {
+            let Ok(mut p) = proc.lock() else { return None };
+            match p.try_wait() {
                 Ok(Some(st)) => return Some(st),
                 Ok(None) => {}
                 Err(_) => return None,
             }
             let t = start.elapsed();
+            // Unix: kill するのは、前の周までに SIGTERM を送ってあるときだけ(同じ周に続けて送らない)
+            #[cfg(unix)]
+            let may_kill = termed;
+            #[cfg(not(unix))]
+            let may_kill = true;
+            #[cfg(unix)]
             if !termed && t >= term_after {
                 // SIGTERM: エンジンはこれを受けても後始末して終わる(ffmpeg を残さない)
                 unsafe {
-                    libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+                    libc::kill(p.child.id() as libc::pid_t, libc::SIGTERM);
                 }
                 termed = true;
-            } else if termed && t >= term_after + kill_after {
-                let _ = c.kill();
-                return c.wait().ok();
+            }
+            if may_kill && t >= term_after + kill_after {
+                return p.force_kill();
             }
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -266,11 +371,12 @@ fn engine_command(loc: &EngineLocation) -> Proc {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    hide_console_window(&mut cmd);
     cmd
 }
 
 pub struct EngineHandle {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<EngineProc>>,
     stdin: Option<ChildStdin>,
     inbox: Arc<AppInbox>,
 }
@@ -290,7 +396,8 @@ impl EngineHandle {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("エンジンの標準出力を取得できません")?;
         let stderr = child.stderr.take().ok_or("エンジンのエラー出力を取得できません")?;
-        let child = Arc::new(Mutex::new(child));
+        // Windows ではここで Job に入れる。エンジンは start を受けるまで ffmpeg を起動しないので間に合う
+        let child = Arc::new(Mutex::new(EngineProc::new(child)));
         let inbox: Arc<AppInbox> = Arc::new(Inbox::default());
 
         // エラー出力: 読み捨てつつ末尾だけ覚える(ディスクには書かない)
@@ -323,6 +430,22 @@ impl EngineHandle {
                 .map_err(|e| format!("スレッドを作れません: {e}"))?;
         }
 
+        // Windows: ffmpeg はエンジンの標準出力のハンドルも引き継ぎうる。その場合、エンジンだけが異常終了すると
+        // 読み取りスレッドに EOF が来ないので、別に終了を見張る(try_wait が終了を見つけると ffmpeg も止める)
+        #[cfg(windows)]
+        {
+            let child = Arc::clone(&child);
+            std::thread::Builder::new()
+                .name("engine-exit-monitor".into())
+                .spawn(move || loop {
+                    match child.lock().map(|mut p| p.try_wait()) {
+                        Ok(Ok(None)) => std::thread::sleep(Duration::from_millis(200)),
+                        _ => break,
+                    }
+                })
+                .map_err(|e| format!("スレッドを作れません: {e}"))?;
+        }
+
         Ok(Self { child, stdin, inbox })
     }
 
@@ -342,7 +465,7 @@ impl EngineHandle {
     }
 
     /// 止める要求(待たない)。quit を送り、標準入力を閉じる。
-    /// 3 秒で終わらなければ見張りスレッドが SIGTERM、さらに 2 秒で kill する
+    /// 3 秒で終わらなければ見張りスレッドが SIGTERM、さらに 2 秒で kill する(Windows は 5 秒で強制終了)
     pub fn request_stop(&mut self) {
         if self.stdin.is_some() {
             let _ = self.send(&Command::Quit);
@@ -371,7 +494,7 @@ impl Drop for EngineHandle {
 fn reader_loop(
     stdout: std::process::ChildStdout,
     inbox: &AppInbox,
-    child: &Mutex<Child>,
+    child: &Mutex<EngineProc>,
     tail: &Mutex<VecDeque<String>>,
     kind: OverlayKind,
 ) {
@@ -466,6 +589,72 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_prefix_is_removed() {
+        let f = |s: &str| strip_verbatim(PathBuf::from(s));
+        assert_eq!(f(r"\\?\C:\repo\.git"), PathBuf::from(r"C:\repo\.git"));
+        assert_eq!(f(r"\\?\UNC\server\share\x"), PathBuf::from(r"\\server\share\x"));
+        assert_eq!(f(r"\\?\Volume{abc}\x"), PathBuf::from(r"\\?\Volume{abc}\x"));
+        assert_eq!(f("/main/.git"), PathBuf::from("/main/.git"));
+    }
+
+    #[test]
+    fn camera_device_uses_env_or_zero() {
+        assert_eq!(camera_device(None), "0");
+        assert_eq!(camera_device(Some("")), "0");
+        assert_eq!(camera_device(Some("  ")), "0");
+        assert_eq!(camera_device(Some("1")), "1");
+        assert_eq!(camera_device(Some(" HD Pro Webcam C920 ")), "HD Pro Webcam C920");
+    }
+
+    /// Job に入れた cmd に ping(孫プロセス)を起動させる。cmd は標準入力の命令を待つので、
+    /// Job に入れた後で孫を起動できる。戻り値の受信側には、標準出力が EOF になる(cmd も ping も
+    /// 終わった)と 1 回届く
+    #[cfg(windows)]
+    fn cmd_with_grandchild() -> (EngineProc, std::sync::mpsc::Receiver<()>) {
+        use std::io::Read;
+        let mut child = Proc::new("cmd").arg("/Q").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let proc = EngineProc::new(child);
+        assert!(proc.job.is_some(), "Job を作れない");
+        writeln!(stdin, "ping -n 60 127.0.0.1").unwrap();
+        // ping の出力が出るまで読み、孫が起動したことを確かめる
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        // "TTL=" は応答の行にだけ出て、日本語版 Windows でも同じ
+        while !String::from_utf8_lossy(&seen).contains("TTL=") {
+            let n = stdout.read(&mut buf).unwrap();
+            assert!(n > 0, "ping が起動しない");
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _stdin = stdin; // cmd が EOF で先に終わらないよう持っておく
+            let mut rest = Vec::new();
+            let _ = stdout.read_to_end(&mut rest);
+            let _ = tx.send(());
+        });
+        (proc, rx)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_or_kill_stops_grandchild_through_job() {
+        let (proc, eof) = cmd_with_grandchild();
+        let proc = Mutex::new(proc);
+        assert!(wait_or_kill(&proc, Duration::from_millis(100), Duration::from_millis(100)).is_some());
+        eof.recv_timeout(Duration::from_secs(10)).expect("孫プロセスが残っている");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_job_stops_processes() {
+        let (proc, eof) = cmd_with_grandchild();
+        drop(proc); // Job のハンドルが閉じる = KILL_ON_JOB_CLOSE
+        eof.recv_timeout(Duration::from_secs(10)).expect("プロセスが残っている");
+    }
+
+    #[test]
     fn root_resolution_prefers_env_then_manifest_parent() {
         let m = Path::new("/repo/desktop");
         assert_eq!(resolve_root(Some("/x/y"), m), PathBuf::from("/x/y"));
@@ -484,10 +673,11 @@ mod tests {
         assert!(err.contains("cargo build --release"), "{err}");
         // バイナリがあれば見つかる。cwd は pose_extractor/
         std::fs::create_dir_all(dir.join("pose_extractor/target/release")).unwrap();
-        std::fs::write(dir.join("pose_extractor/target/release/pose-extract"), b"").unwrap();
+        let exe = format!("target/release/pose-extract{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(dir.join("pose_extractor").join(&exe), b"").unwrap();
         let loc = locate_in(&dir).unwrap();
         assert_eq!(loc.cwd, dir.join("pose_extractor"));
-        assert!(loc.bin.ends_with("target/release/pose-extract"));
+        assert!(loc.bin.ends_with(&exe));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -550,6 +740,7 @@ mod tests {
 
     /// 偽のエンジン(シェルスクリプト)を起動して、JSON 行の受信・コマンド送信・EOF での終了・Exited を確かめる。
     /// 本物のエンジン・モデル・カメラは使わない
+    #[cfg(unix)]
     #[test]
     fn spawn_fake_engine_roundtrip_and_exit() {
         let dir = std::env::temp_dir().join(format!("attn_fake_engine_{}", std::process::id()));
@@ -623,6 +814,7 @@ mod tests {
     // 実行: cargo test --release -- --ignored --nocapture --test-threads=1
     // 先に pose_extractor で cargo build --release が必要。カメラは開かない(偽の ffmpeg を PATH に置く)
 
+    #[cfg(unix)]
     fn process_exists(pattern: &str) -> bool {
         Proc::new("pgrep").args(["-f", pattern]).output().map(|o| o.status.success()).unwrap_or(false)
     }
@@ -652,6 +844,7 @@ mod tests {
 
     /// 偽の ffmpeg(引数を無視して寝るだけ = 映像が来ない最悪のケース)でカメラ経路を再現し、
     /// ハンドルの Drop(アプリ終了時の処理)でエンジンと ffmpeg が残らないことを確かめる
+    #[cfg(unix)]
     #[test]
     #[ignore]
     fn drop_cleans_up_camera_engine_and_ffmpeg() {
@@ -688,6 +881,7 @@ mod tests {
     }
 
     /// 動画入力の途中で request_stop → Exited(終了コード 0)、ffmpeg も残らない
+    #[cfg(unix)]
     #[test]
     #[ignore]
     fn request_stop_during_file_playback() {

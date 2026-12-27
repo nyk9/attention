@@ -74,7 +74,12 @@ pub struct ProgressView {
 }
 
 /// リポジトリ直下からのデータディレクトリの相対位置
-const DEFAULT_DATA_SUBDIR: &str = "transformer_burn/data/raw_jsl";
+const DEFAULT_DATA_SUBDIR: [&str; 3] = ["transformer_burn", "data", "raw_jsl"];
+
+/// `<root>/transformer_burn/data/raw_jsl`。1 段ずつつなぐと、区切りが OS の形にそろう(Windows は `\`)
+fn default_data_dir(root: &Path) -> PathBuf {
+    DEFAULT_DATA_SUBDIR.iter().fold(root.to_path_buf(), |p, part| p.join(part))
+}
 
 /// データディレクトリがどの方法で決まったか(エラー文言に出す)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,13 +125,13 @@ pub fn choose_data_dir(
         let path = PathBuf::from(v);
         return DataDirChoice { tried: vec![path.clone()], path, origin: DataDirOrigin::Env };
     }
-    let default = repo_root.join(DEFAULT_DATA_SUBDIR);
+    let default = default_data_dir(repo_root);
     if exists(&default) {
         return DataDirChoice { tried: vec![default.clone()], path: default, origin: DataDirOrigin::Default };
     }
     let mut tried = vec![default.clone()];
     if let Some(main) = main_checkout() {
-        let candidate = main.join(DEFAULT_DATA_SUBDIR);
+        let candidate = default_data_dir(&main);
         if candidate != default {
             tried.push(candidate.clone());
             if exists(&candidate) {
@@ -526,9 +531,11 @@ mod tests {
         let c = choose_data_dir(None, root, |_| false, || Some(PathBuf::from("/main")));
         assert_eq!(c.tried.len(), 2);
         let msg = missing_dir_message(&c);
-        assert!(msg.contains("撮影データのフォルダが見つかりません: /repo/transformer_burn/data/raw_jsl"), "{msg}");
+        // 表示は OS の区切り文字になるので、期待値も同じ作り方にする
+        let shown = |r: &str| default_data_dir(Path::new(r)).display().to_string();
+        assert!(msg.contains(&format!("撮影データのフォルダが見つかりません: {}", shown("/repo"))), "{msg}");
         assert!(msg.contains("既定の場所"), "{msg}");
-        assert!(msg.contains("/main/transformer_burn/data/raw_jsl"), "{msg}");
+        assert!(msg.contains(&shown("/main")), "{msg}");
         assert!(msg.contains("worktree では raw_jsl は複製されません"), "{msg}");
         assert!(msg.contains(DATA_DIR_ENV), "{msg}");
     }

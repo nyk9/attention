@@ -22,6 +22,8 @@ mod protocol;
 mod quiz;
 mod quiz_view;
 mod state;
+#[cfg(windows)]
+mod winjob;
 
 use capture_guide::{hand_run, progress as guide_progress, GuideState};
 use engine::{AppInbox, EngineHandle, EngineLocation, Incoming};
@@ -42,12 +44,22 @@ use state::{format_secs, hands_text, percent, AppMode, AppModel, CapturePhase, L
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// キー操作・メニューの動作(アクション)。スペース = 手動の開始/停止、cmd-q = 終了
+// キー操作・メニューの動作(アクション)。スペース = 手動の開始/停止、cmd-q(Windows は ctrl-q)= 終了
 actions!(attention_app, [ToggleRecording, QuitApp]);
 
 /// 日本語を確実に出すフォント。gpui-component の既定は ".SystemUIFont" だが、
-/// 日本語の字形を Hiragino に固定して見た目を安定させる
+/// 日本語の字形を OS ごとのフォントに固定して見た目を安定させる
+#[cfg(not(windows))]
 const JP_FONT: &str = "Hiragino Sans";
+/// Windows に標準で入っている日本語フォント
+#[cfg(windows)]
+const JP_FONT: &str = "Yu Gothic UI";
+
+/// 終了のキー。Windows の "cmd" は Windows キーになってしまうので ctrl にする
+#[cfg(not(windows))]
+const QUIT_KEY: &str = "cmd-q";
+#[cfg(windows)]
+const QUIT_KEY: &str = "ctrl-q";
 
 /// 開発用の診断出力(標準エラー)を出すか。環境変数 `ATTENTION_APP_DEBUG` が設定されていれば有効。
 /// 映像・特徴量は出さない(イベントの種類と件数、レイアウトの寸法だけ)
@@ -235,8 +247,9 @@ impl LiveApp {
     }
 
     fn start_camera(&mut self, cx: &mut Context<Self>) {
-        // 「カメラで開始」: デバイス "0"。区切り方は開始前に選んだ値のまま(ここで上書きしない)
-        self.start_session(SourceSpec::Camera { device: "0".into() }, cx);
+        // 「カメラで開始」: デバイスは ATTENTION_CAMERA_DEVICE、無ければ "0"。区切り方は開始前に選んだ値のまま(ここで上書きしない)
+        let device = engine::camera_device(std::env::var(engine::CAMERA_DEVICE_ENV).ok().as_deref());
+        self.start_session(SourceSpec::Camera { device }, cx);
     }
 
     /// 停止を要求する(待たない。終了は poll が Exited で気づく)
@@ -1105,9 +1118,12 @@ fn tone_colors(t: Tone) -> (gpui::Hsla, gpui::Hsla) {
     }
 }
 
-/// パスを折り返せるようにする(`/` の後ろに幅 0 の空白を入れる。表示だけで、中身は変えない)
+/// パスを折り返せるようにする(`/`(Windows は `\` も)の後ろに幅 0 の空白を入れる。表示だけで、中身は変えない)
 fn wrappable_path(p: &str) -> SharedString {
-    SharedString::from(p.replace('/', "/\u{200B}"))
+    let s = p.replace('/', "/\u{200B}");
+    #[cfg(windows)]
+    let s = s.replace('\\', "\\\u{200B}");
+    SharedString::from(s)
 }
 
 impl LiveApp {
@@ -1596,7 +1612,7 @@ fn main() {
 
         cx.bind_keys([
             KeyBinding::new("space", ToggleRecording, Some("LiveApp")),
-            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new(QUIT_KEY, QuitApp, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
 

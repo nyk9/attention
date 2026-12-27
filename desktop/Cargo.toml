@@ -23,8 +23,20 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # gpui の RenderImage::new が SmallVec<[Frame; 1]> を受け取るため
 smallvec = "1"
 anyhow = "1"
+
+[target.'cfg(unix)'.dependencies]
 # 終了処理で子プロセスに SIGTERM を送るために使う
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Job Object(エンジンと孫の ffmpeg をまとめて止める)と、コンソール窓を出さない指定に使う。
+# Cargo.lock に既にある版に合わせ、使う feature だけを有効にする
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 # 既定のまま(最適化あり)。ビルド時間が気になる場合は opt-level を下げられる

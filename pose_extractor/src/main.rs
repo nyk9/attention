@@ -381,16 +381,21 @@ fn session_wizard(theme: &ColorfulTheme) -> Result<()> {
         .default(RAW_JSL_DIR.into())
         .interact_text()?;
 
-    // OBS/QuickTime の既定保存先(~/Movies)を初期値として提示。
+    // OBS/QuickTime の既定保存先(~/Movies。Windows の OBS は %USERPROFILE%\Videos)を初期値として提示。
     // dialoguer の Input ビルダーは self を消費するため、default 有無で分岐する
-    let home = std::env::var("HOME").unwrap_or_default();
+    let (home_var, videos_dir) = if cfg!(windows) {
+        ("USERPROFILE", "Videos")
+    } else {
+        ("HOME", "Movies")
+    };
+    let home = std::env::var(home_var).unwrap_or_default();
     let prompt = "監視する録画フォルダ(OBS/QuickTime の保存先)";
     let watch: String = if home.is_empty() {
         Input::with_theme(theme).with_prompt(prompt).interact_text()?
     } else {
         Input::with_theme(theme)
             .with_prompt(prompt)
-            .default(format!("{home}/Movies"))
+            .default(Path::new(&home).join(videos_dir).display().to_string())
             .interact_text()?
     };
 
@@ -1751,7 +1756,11 @@ fn run_wizard() -> Result<Vec<RunConfig>> {
         };
         let dir: String = Input::with_theme(&theme)
             .with_prompt(prompt)
-            .default("/tmp/overlay".into())
+            .default(if cfg!(windows) {
+                    std::env::temp_dir().join("overlay").display().to_string()
+                } else {
+                    "/tmp/overlay".into()
+                })
             .interact_text()?;
         // 動画 mp4(全フレーム・手の骨格つき)か、サンプル PNG 数枚か
         let mode_idx = Select::with_theme(&theme)
@@ -3478,6 +3487,9 @@ where
             "rgb24",
             "-",
         ])
+        // 親の標準入力は渡さない(エンジンでは JSON コマンドのパイプ。Windows では、別スレッドが読んでいる
+        // パイプを子が受け取ると起動中に固まることがある)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .context("Failed to spawn ffmpeg")?;
@@ -3538,6 +3550,7 @@ fn encode_overlay_video(dir: &Path, out: &Path, fps: f64) -> Result<()> {
             "yuv420p",
             out.to_str().context("overlay output path must be UTF-8")?,
         ])
+        .stdin(Stdio::null())
         .status()
         .context("Failed to spawn ffmpeg for overlay video")?;
     if !status.success() {
@@ -4633,7 +4646,7 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(6);
         let videos: Vec<PathBuf> = match std::env::var("FPS_VIDEOS") {
-            Ok(v) => v.split(':').map(PathBuf::from).collect(),
+            Ok(v) => std::env::split_paths(&v).collect(),
             Err(_) => sample_raw_jsl_takes(n),
         };
         if videos.is_empty() {

@@ -462,7 +462,7 @@ impl FfmpegInput {
     /// 注意: ここで**カメラが起動する**
     fn open_camera(device: &str) -> Result<Self> {
         Self::spawn(
-            camera_ffmpeg_args(device),
+            camera_ffmpeg_args(device)?,
             CAMERA_CROP_W as usize,
             CAMERA_CAPTURE_H as usize,
             "camera",
@@ -518,9 +518,15 @@ impl CaptureInput for FfmpegInput {
         drop(s);
         let what = self.what;
         let reason = self.failure_reason();
+        let hint = if what == "camera" {
+            super::camera_permission_hint()
+        } else {
+            ""
+        };
         anyhow::bail!(
-            "入力が止まりました({}。権限・デバイス番号・解像度を確認してください):\n{}",
+            "入力が止まりました({}。権限・デバイス番号・解像度を確認してください{}):\n{}",
             what,
+            hint,
             reason
         )
     }
@@ -2324,7 +2330,11 @@ mod tests {
     fn stale_temp_dirs_of_dead_processes_are_swept_but_live_ones_are_kept() {
         let base = scratch("sweep");
         // 死んだ持ち主: すぐ終わる子プロセスの PID(終了を待ってから使う)
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
         let dead = child.id();
         child.wait().unwrap();
         let stale = base.join(format!("{TEMP_PREFIX}{dead}"));
@@ -2335,7 +2345,17 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         std::fs::write(odd.join("notes.txt"), b"keep me").unwrap();
         // 生きている持ち主(このテストのプロセスの親 = テストランナー)のものは触らない
+        #[cfg(unix)]
         let alive_pid = std::os::unix::process::parent_id();
+        // Windows には親の PID を取る標準の方法が無いので、テストの間だけ生きている子プロセスを使う
+        #[cfg(windows)]
+        let mut alive_child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let alive_pid = alive_child.id();
         assert!(pid_alive(alive_pid));
         let alive = base.join(format!("{TEMP_PREFIX}{alive_pid}"));
         std::fs::create_dir_all(&alive).unwrap();
@@ -2352,6 +2372,11 @@ mod tests {
         assert!(other.join("take-1.mp4").exists());
         assert!(t.dir().is_dir());
         drop(t);
+        #[cfg(windows)]
+        {
+            let _ = alive_child.kill();
+            let _ = alive_child.wait();
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -3094,6 +3119,8 @@ mod tests {
     #[test]
     fn live_path_never_calls_capture() {
         fn non_test_source(full: &str) -> String {
+            // Windows の git は改行を CRLF にして取り出すことがあるので、LF にそろえてから探す
+            let full = full.replace("\r\n", "\n");
             let cut = full.find("\n#[cfg(test)]\nmod tests {").unwrap_or(full.len());
             full[..cut]
                 .lines()

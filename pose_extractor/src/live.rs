@@ -52,6 +52,8 @@ pub use json_engine::run_engine_json;
 // (`run_session`・`json_engine::serve_live`)からは呼ばない(呼び出しは `json_engine::serve_dispatch` の 1 か所だけ)。
 // 設計: docs/desktop-capture-design.md
 mod capture;
+// Windows のカメラ指定(dshow)の一覧解析と選択
+mod dshow;
 
 /// ライブ用の既定モデル(51語 510テイク・handshape+標準化。preprocess.json を持つので、前処理は
 /// そこから決まる = full-frame + uniform)。旧既定の暫定デモ用モデル `rec_demo_center_signspan` は
@@ -248,23 +250,49 @@ impl Drop for VideoFileSource {
     }
 }
 
-/// カメラ入力で ffmpeg(avfoundation)に渡す引数。実行はしない純粋関数(テスト用に分離)。
-/// `device` は avfoundation のデバイス番号("0" = FaceTime HD カメラ)。
-/// ":none" は音声を取らない指定。
-fn camera_ffmpeg_args(device: &str) -> Vec<String> {
+/// ffmpeg のカメラ入力方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraApi {
+    /// macOS
+    AvFoundation,
+    /// Windows(DirectShow)
+    Dshow,
+}
+
+impl CameraApi {
+    // Rust メモ: `cfg!(windows)` はコンパイル時に true/false になるマクロ。`#[cfg(..)]` と違って
+    // 両方の分岐がどの OS でもコンパイルされるので、Mac でも Windows 側をテストできる
+    fn current() -> Self {
+        if cfg!(windows) {
+            CameraApi::Dshow
+        } else {
+            CameraApi::AvFoundation
+        }
+    }
+}
+
+/// dshow の受信バッファ。既定(約 3MB)は 1920x1080 の生映像 1 フレーム(約 4MB)より小さく、
+/// コマ落ちするので大きくする(yuyv422 で約 2 秒分。こちらは読み続けるので遅延は溜まらない)
+const DSHOW_RTBUFSIZE: &str = "256M";
+
+/// カメラ入力で ffmpeg に渡す引数。実行はしない純粋関数(テスト用に分離)。
+/// `device` は avfoundation ならデバイス番号("0" = FaceTime HD カメラ)、
+/// dshow ならカメラの名前(番号は先に `dshow::resolve_dshow_device` で名前にする)。
+fn camera_ffmpeg_args_for(api: CameraApi, device: &str) -> Vec<String> {
     // -nostdin: ffmpeg は既定で端末の標準入力を読み(q で終了する等)、端末を raw モードにする。
     // 放置すると Enter / q が ffmpeg に奪われ、こちらのキー入力が届かなくなる
-    let mut args: Vec<String> = [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "avfoundation",
-    ]
+    let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-f"]
         .iter()
         .map(|s| s.to_string())
         .collect();
+    match api {
+        CameraApi::AvFoundation => args.push("avfoundation".into()),
+        CameraApi::Dshow => args.extend(
+            ["dshow", "-rtbufsize", DSHOW_RTBUFSIZE]
+                .iter()
+                .map(|s| s.to_string()),
+        ),
+    }
     args.extend(["-framerate".into(), CAMERA_FPS.to_string()]);
     args.extend([
         "-video_size".into(),
@@ -273,7 +301,12 @@ fn camera_ffmpeg_args(device: &str) -> Vec<String> {
     if let Some(fmt) = CAMERA_INPUT_PIXEL_FORMAT {
         args.extend(["-pixel_format".into(), fmt.to_string()]);
     }
-    args.extend(["-i".into(), format!("{}:none", device)]);
+    // ":none"(avfoundation)は音声を取らない指定。dshow は audio= を書かなければ映像だけ
+    let input = match api {
+        CameraApi::AvFoundation => format!("{}:none", device),
+        CameraApi::Dshow => format!("video={}", device),
+    };
+    args.extend(["-i".into(), input]);
     // 中央を 1620x1080 に切る(crop の x,y を省略すると中央)。学習データと同じ寸法にする
     args.extend([
         "-vf".into(),
@@ -288,6 +321,24 @@ fn camera_ffmpeg_args(device: &str) -> Vec<String> {
             .map(|s| s.to_string()),
     );
     args
+}
+
+/// この OS 用のカメラ引数。Windows では番号を名前に直すために ffmpeg で一覧を取ることがある(失敗しうる)
+fn camera_ffmpeg_args(device: &str) -> Result<Vec<String>> {
+    let api = CameraApi::current();
+    Ok(match api {
+        CameraApi::AvFoundation => camera_ffmpeg_args_for(api, device),
+        CameraApi::Dshow => camera_ffmpeg_args_for(api, &dshow::resolve_dshow_device(device)?),
+    })
+}
+
+/// カメラが止まったときの文言に足す、Windows だけの許可の案内(Mac では空)
+fn camera_permission_hint() -> &'static str {
+    if cfg!(windows) {
+        "。Windows の許可は 設定 → プライバシーとセキュリティ → カメラ で、「カメラ アクセス」と「デスクトップ アプリがカメラにアクセスできるようにする」をオンにします"
+    } else {
+        ""
+    }
 }
 
 /// 読み取りスレッドとメインスレッドで共有する「最新フレーム置き場」
@@ -336,7 +387,7 @@ fn spawn_frame_reader(
     })
 }
 
-/// Mac のカメラ(ffmpeg avfoundation)を入力元にする。
+/// カメラ(ffmpeg の avfoundation / dshow)を入力元にする。
 ///
 /// 1 フレームは 1620x1080x3 = 約 5.2MB で、30fps だと約 157MB/s が流れる。推論はそれより
 /// 遅い(約 8fps 想定)ので、**読み取りスレッドがパイプを読み続けて最新の 1 枚だけ保持**し、
@@ -363,7 +414,7 @@ impl CameraSource {
     /// 注意: ここで**カメラが起動する**(初回はターミナルアプリにカメラ権限のダイアログが出る)
     fn open(device: &str) -> Result<Self> {
         let mut child = Command::new("ffmpeg")
-            .args(camera_ffmpeg_args(device))
+            .args(camera_ffmpeg_args(device)?)
             // 端末の標準入力を引き継がせない(-nostdin と二重で、キー入力を奪われないようにする)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -444,7 +495,8 @@ impl FrameSource for CameraSource {
         }
         drop(s); // failure_reason が self を借りるので、先に錠を手放す
         anyhow::bail!(
-            "カメラ入力が止まりました(権限・デバイス番号・解像度を確認してください):\n{}",
+            "カメラ入力が止まりました(権限・デバイス番号・解像度を確認してください{}):\n{}",
+            camera_permission_hint(),
             self.failure_reason()
         )
     }
@@ -1672,13 +1724,24 @@ pub fn live_wizard(theme: &ColorfulTheme) -> Result<()> {
                 ],
             )?;
             let device: String = Input::with_theme(theme)
-                .with_prompt("カメラのデバイス番号(avfoundation。FaceTime HD カメラは通常 0)")
+                .with_prompt(if cfg!(windows) {
+                    "カメラの番号または名前(dshow。最初のカメラは通常 0)"
+                } else {
+                    "カメラのデバイス番号(avfoundation。FaceTime HD カメラは通常 0)"
+                })
                 .default("0".into())
                 .interact_text()?;
-            println!(
-                "\nカメラを起動します(初回はターミナルアプリにカメラ権限のダイアログが出ます。\n\
-                 拒否した場合は システム設定 → プライバシーとセキュリティ → カメラ で許可)。"
-            );
+            if cfg!(windows) {
+                println!(
+                    "\nカメラを起動します(映像が出ない場合は 設定 → プライバシーとセキュリティ → カメラ で\n\
+                     「カメラ アクセス」と「デスクトップ アプリがカメラにアクセスできるようにする」をオンにしてください)。"
+                );
+            } else {
+                println!(
+                    "\nカメラを起動します(初回はターミナルアプリにカメラ権限のダイアログが出ます。\n\
+                     拒否した場合は システム設定 → プライバシーとセキュリティ → カメラ で許可)。"
+                );
+            }
             let mut source = CameraSource::open(device.trim())?;
             println!("{}\n(カメラ映像・特徴量は保存しません)\n", camera_usage(mode));
             let mut keys = StdinKeys::spawn();
@@ -1804,7 +1867,9 @@ mod tests {
     #[test]
     fn ensure_model_dir_errors_when_model_bin_missing() {
         let err = ensure_model_dir(Path::new("/nonexistent/rec_x"), ModelDirSource::Explicit).unwrap_err();
-        assert!(err.to_string().contains("/nonexistent/rec_x/model.bin"), "{err}");
+        // 期待値は OS の絶対パス表記にする(Windows ではドライブ名と '\' が付く)
+        let expected = std::path::absolute("/nonexistent/rec_x").unwrap().join("model.bin");
+        assert!(err.to_string().contains(&expected.display().to_string()), "{err}");
         // model.bin があれば通る(一時ディレクトリに空ファイルを置く)
         let dir = std::env::temp_dir().join(format!("model_dir_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1986,7 +2051,7 @@ mod tests {
     // カメラ起動の引数(実行はしない): avfoundation 入力・1920x1080 を 1620 幅に中央クロップ・rgb24
     #[test]
     fn camera_args_capture_then_crop_to_training_size() {
-        let a = camera_ffmpeg_args("0");
+        let a = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0");
         let joined = a.join(" ");
         assert!(joined.contains("-f avfoundation"));
         assert!(joined.contains("-framerate 30"));
@@ -2000,6 +2065,23 @@ mod tests {
         let pos = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert!(pos("-i") < pos("-vf"));
         assert!(pos("-i") < pos("-fps_mode"));
+    }
+
+    // Windows 用の引数(Mac でもテストできる): dshow 入力・名前指定・出力側は共通
+    #[test]
+    fn camera_args_for_dshow_use_the_device_name() {
+        let a = camera_ffmpeg_args_for(CameraApi::Dshow, "USB カメラ");
+        let pos = |s: &str| a.iter().position(|x| x == s).unwrap();
+        assert_eq!(a[pos("-f") + 1], "dshow");
+        assert_eq!(a[pos("-rtbufsize") + 1], DSHOW_RTBUFSIZE);
+        assert_eq!(a[pos("-framerate") + 1], "30");
+        assert_eq!(a[pos("-video_size") + 1], "1920x1080");
+        assert_eq!(a[pos("-i") + 1], "video=USB カメラ");
+        assert!(pos("-rtbufsize") < pos("-i"), "入力側のオプション");
+        // -i より後ろは avfoundation と同じ
+        let mac = camera_ffmpeg_args_for(CameraApi::AvFoundation, "0");
+        let mac_pos = mac.iter().position(|x| x == "-i").unwrap();
+        assert_eq!(a[pos("-i") + 2..], mac[mac_pos + 2..]);
     }
 
     #[test]
@@ -2803,7 +2885,7 @@ mod tests {
             }
         }
         let videos: Vec<PathBuf> = match std::env::var("LIVE_SMOKE_VIDEOS") {
-            Ok(v) => v.split(':').map(PathBuf::from).collect(),
+            Ok(v) => std::env::split_paths(&v).collect(),
             Err(_) => crate::tests::sample_raw_jsl_takes(5),
         };
         if videos.is_empty() {
@@ -2953,7 +3035,7 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(8);
         let videos: Vec<PathBuf> = match std::env::var("LIVE_SMOKE_VIDEOS") {
-            Ok(v) => v.split(':').map(PathBuf::from).collect(),
+            Ok(v) => std::env::split_paths(&v).collect(),
             Err(_) => crate::tests::sample_raw_jsl_takes(n),
         };
         if videos.is_empty() {

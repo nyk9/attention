@@ -1385,6 +1385,7 @@ pub fn run_engine_json() -> Result<()> {
 //
 // 標準ライブラリだけで済ませるため、必要な少数の C 関数(dup / dup2 / fcntl / signal / kill)は
 // `extern "C"` で直接宣言している(これらは std がすでにリンクしている libc のもの。クレートは増やさない)。
+// Windows では同じ役目を kernel32 の関数(`extern "system"`)で行う。
 // `unsafe` はこの節に閉じ込めている。
 
 #[cfg(unix)]
@@ -1407,6 +1408,60 @@ mod sys {
     pub const F_GETFD: c_int = 1;
     pub const F_SETFD: c_int = 2;
     pub const FD_CLOEXEC: c_int = 1;
+}
+
+// Rust メモ: `extern "system"` は Windows の API が使う呼び出し規約。HANDLE(OS が開いている物の番号)は
+// ポインタと同じ幅なので、`*mut c_void` で受ける(u32 にすると 64bit で切り詰められる)。
+// BOOL は i32(0 = 失敗)、DWORD は u32
+#[cfg(windows)]
+mod sys {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const WAIT_TIMEOUT: u32 = 0x102;
+    pub const ERROR_ACCESS_DENIED: i32 = 5;
+    pub const CTRL_C_EVENT: u32 = 0;
+    pub const CTRL_BREAK_EVENT: u32 = 1;
+    pub const CTRL_CLOSE_EVENT: u32 = 2;
+    pub const CTRL_LOGOFF_EVENT: u32 = 5;
+    pub const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    pub type CtrlHandler = unsafe extern "system" fn(u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetStdHandle(which: u32) -> Handle;
+        pub fn SetStdHandle(which: u32, handle: Handle) -> i32;
+        pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        #[cfg(test)]
+        pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        pub fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        pub fn TerminateProcess(handle: Handle, exit_code: u32) -> i32;
+        pub fn CloseHandle(handle: Handle) -> i32;
+        pub fn SetConsoleCtrlHandler(handler: Option<CtrlHandler>, add: i32) -> i32;
+    }
+}
+
+/// そのハンドルを子プロセスに引き継がないようにする。成功したら true。
+///
+/// Windows の Rust は「継承可能なハンドルは全部引き継ぐ」設定で子プロセス(ffmpeg など)を起動する。
+/// JSON 用の書き込み口が漏れると、エンジンが死んでも ffmpeg が生きている限り画面側に EOF(終わり)が届かない。
+/// (子に `Stdio::Inherit` で渡すぶんは、std が継承可能な複製を作り直すので影響しない)
+#[cfg(windows)]
+fn clear_inherit(handle: sys::Handle) -> bool {
+    if handle.is_null() || handle == sys::INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // SAFETY: ハンドルの属性を 1 つ外すだけ。無効な値なら失敗(0)が返る
+    unsafe { sys::SetHandleInformation(handle, sys::HANDLE_FLAG_INHERIT, 0) != 0 }
 }
 
 /// `fd` を複製し、複製に close-on-exec(FD_CLOEXEC)を付けて返す。失敗したら負の値。
@@ -1449,6 +1504,26 @@ extern "C" fn on_signal(_sig: std::os::raw::c_int) {
     SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
 }
 
+/// Windows のコンソール制御イベント(Ctrl+C など)。OS が別スレッドでこの関数を呼ぶ。
+/// 戻り値 1 = 処理した(既定の「即終了」をしない)
+#[cfg(windows)]
+unsafe extern "system" fn on_console_event(event: u32) -> i32 {
+    match event {
+        sys::CTRL_C_EVENT | sys::CTRL_BREAK_EVENT => {
+            SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
+            1
+        }
+        sys::CTRL_CLOSE_EVENT | sys::CTRL_LOGOFF_EVENT | sys::CTRL_SHUTDOWN_EVENT => {
+            SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
+            // CLOSE などは、この関数が戻った時点で OS がプロセスを終了させる。本体の後始末が
+            // 終わる(= プロセスが自分で終わる)まで戻らずに待つ(OS の猶予は約 5 秒)
+            std::thread::sleep(Duration::from_secs(5));
+            1
+        }
+        _ => 0,
+    }
+}
+
 /// SIGINT(Ctrl+C)と SIGTERM を「終了要求」として扱う。受けたら監視スレッドが ffmpeg を止め、
 /// ループが quit と同じ後始末をして終わる(既定のままだと即死して、Drop が走らない)
 fn install_signal_handlers() {
@@ -1460,6 +1535,13 @@ fn install_signal_handlers() {
         unsafe {
             sys::signal(SIGINT, on_signal as usize);
             sys::signal(SIGTERM, on_signal as usize);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: ハンドラはプロセスが終わるまで有効な関数で、AtomicBool の store と sleep だけをする
+        if unsafe { sys::SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
+            eprintln!("警告: Ctrl+C の後始末を登録できませんでした");
         }
     }
 }
@@ -1474,10 +1556,25 @@ pub(super) fn pid_alive(pid: u32) -> bool {
         // 権限が無い(EPERM)なら存在はしている
         r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        true
+        // SAFETY: OpenProcess は PID と権限の整数だけを受け取る。開けたハンドルはここで必ず閉じる
+        unsafe {
+            let h = sys::OpenProcess(
+                sys::PROCESS_QUERY_LIMITED_INFORMATION | sys::SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if h.is_null() {
+                // 権限が無い(アクセス拒否)なら存在はしている
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(sys::ERROR_ACCESS_DENIED);
+            }
+            // 待ち時間 0 で「まだ終わっていない(タイムアウト)」なら生きている
+            let r = sys::WaitForSingleObject(h, 0);
+            sys::CloseHandle(h);
+            r == sys::WAIT_TIMEOUT
+        }
     }
 }
 
@@ -1507,8 +1604,23 @@ pub(super) fn kill_registered_child() {
                 sys::kill(pid as std::os::raw::c_int, SIGKILL);
             }
         }
-        #[cfg(not(unix))]
-        let _ = pid;
+        #[cfg(windows)]
+        {
+            // SAFETY: まだ回収(wait)されていない子プロセスの PID(`Child` がハンドルを持っている間、
+            // PID は使い回されない)。開けたハンドルはここで必ず閉じる
+            unsafe {
+                let h = sys::OpenProcess(sys::PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    if sys::TerminateProcess(h, 1) == 0 {
+                        eprintln!(
+                            "警告: ffmpeg を停止できませんでした: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    sys::CloseHandle(h);
+                }
+            }
+        }
     }
 }
 
@@ -1528,6 +1640,9 @@ fn spawn_stop_watcher(stop: StopFlag) {
 }
 
 /// JSON を書く先を作る。標準出力(fd 1)を複製して JSON 専用にし、fd 1 自体は標準エラーに付け替える。
+/// Windows では元の標準出力ハンドルを JSON 専用にし、標準出力の指す先を標準エラーに差し替える
+/// (Rust の std は書き込みのたびに GetStdHandle を呼ぶので、以後の println! は標準エラーに出る。
+/// ただし C ランタイムの printf には効かない)。
 /// 依存ライブラリや既存コードの `println!`(例: モデル読み込み時の構成表示)が標準出力に混ざって
 /// JSON 行を壊すのを、根元から防ぐ。失敗したら普通の標準出力にフォールバックする
 fn take_json_sink() -> Box<dyn Write + Send> {
@@ -1543,6 +1658,36 @@ fn take_json_sink() -> Box<dyn Write + Send> {
                     return Box::new(std::fs::File::from_raw_fd(fd));
                 }
                 drop(std::fs::File::from_raw_fd(fd));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        // SAFETY: GetStdHandle は番号を受けてハンドルを返すだけ
+        let (input, output, error) = unsafe {
+            (
+                sys::GetStdHandle(sys::STD_INPUT_HANDLE),
+                sys::GetStdHandle(sys::STD_OUTPUT_HANDLE),
+                sys::GetStdHandle(sys::STD_ERROR_HANDLE),
+            )
+        };
+        // 3 つとも子に漏らさない。互いに独立に外す(標準入力・標準エラーは失敗しても続けられる)
+        clear_inherit(input);
+        clear_inherit(error);
+        let output_ok = clear_inherit(output);
+        // 標準エラーが無い(コンソールの無い画面から起動した等)ときは、差し替え先を「無し」(null)にする。
+        // std は null の標準出力への println! を黙って捨てる(JSON には混ざらない)
+        let diag = if error == sys::INVALID_HANDLE_VALUE {
+            std::ptr::null_mut()
+        } else {
+            error
+        };
+        // SAFETY: 差し替えに**成功したあと**は、元の標準出力ハンドルを使う者がほかに居ないので、
+        // その所有権を File が持つ(drop で閉じる = 画面側に EOF が届く)
+        unsafe {
+            if output_ok && sys::SetStdHandle(sys::STD_OUTPUT_HANDLE, diag) != 0 {
+                return Box::new(std::fs::File::from_raw_handle(output));
             }
         }
     }
@@ -3237,6 +3382,60 @@ mod tests {
         drop(unsafe { std::fs::File::from_raw_fd(plain) });
         // 標準入出力そのもの(fd 0〜2)には付いていない(= 付けるのは複製だけ)
         assert!(!fd_is_cloexec(2));
+    }
+
+    // ===== Windows の後始末 =====
+
+    /// テストの間だけ生きている子プロセス
+    #[cfg(windows)]
+    fn long_running_child() -> std::process::Child {
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pid_alive_follows_the_process_state() {
+        assert!(pid_alive(std::process::id()));
+        let mut child = long_running_child();
+        assert!(pid_alive(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // `child` がハンドルを持っているので、PID はまだ使い回されない
+        assert!(!pid_alive(child.id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_registered_child_terminates_the_registered_process() {
+        let mut child = long_running_child();
+        register_child_pid(child.id());
+        kill_registered_child();
+        clear_child_pid();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(1), "TerminateProcess に渡した終了コード");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_inherit_removes_the_flag() {
+        use std::os::windows::io::AsRawHandle;
+        let path = std::env::temp_dir().join(format!("clear_inherit_{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let h = file.as_raw_handle();
+        // SAFETY: 開いているファイルのハンドルの属性を読み書きするだけ
+        unsafe {
+            assert!(sys::SetHandleInformation(h, sys::HANDLE_FLAG_INHERIT, sys::HANDLE_FLAG_INHERIT) != 0);
+            assert!(clear_inherit(h));
+            let mut flags = 0u32;
+            assert!(sys::GetHandleInformation(h, &mut flags) != 0);
+            assert_eq!(flags & sys::HANDLE_FLAG_INHERIT, 0);
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 
     // ===== 終了要求で引き返す =====

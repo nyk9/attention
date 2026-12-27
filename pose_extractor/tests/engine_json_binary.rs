@@ -3,6 +3,7 @@
 //! 子プロセス(ffmpeg)の後始末を見る。
 //!
 //! - カメラは開かない。カメラ経路の後始末は、PATH の先頭に置いた偽の `ffmpeg`(寝るだけのシェルスクリプト)で確かめる
+//!   (偽の `ffmpeg` と `pgrep` を使うテストは Unix 専用。Windows では動かさない)
 //! - 実モデル(ONNX + 学習済みモデル)と raw_jsl の動画が要るものは `#[ignore]`。手動実行:
 //!   `cargo test --release --test engine_json_binary -- --ignored --nocapture`
 //!   (先に `cargo build --release` は不要。テストが必要なバイナリをビルドする)
@@ -40,6 +41,12 @@ impl Engine {
         // 開発者のシェルに ATTENTION_MODEL_DIR があっても、テストの既定モデルを変えないようにする
         cmd.env_remove("ATTENTION_MODEL_DIR");
         cmd.envs(envs.iter().copied());
+        // Windows の一時フォルダは TMPDIR でなく TMP / TEMP で決まる
+        if cfg!(windows) {
+            if let Some((_, v)) = envs.iter().find(|(k, _)| *k == "TMPDIR") {
+                cmd.env("TMP", v).env("TEMP", v);
+            }
+        }
         cmd.arg("--engine-json")
             .current_dir(manifest_dir())
             .stdin(Stdio::piped())
@@ -47,7 +54,9 @@ impl Engine {
             .stderr(Stdio::piped());
         if let Some(dir) = path_prefix {
             let old = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{}:{}", dir.display(), old));
+            // 区切り文字は OS で違う(Unix は ':'、Windows は ';')ので join_paths に任せる
+            let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&old));
+            cmd.env("PATH", std::env::join_paths(paths).unwrap());
         }
         let mut child = cmd.spawn().expect("バイナリを起動できない");
         let stdin = child.stdin.take();
@@ -158,7 +167,9 @@ impl Drop for Engine {
 /// `pgrep -f` で見るので、並列に走ると相手の ffmpeg を自分の孤児と見間違える
 static VIDEO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `pgrep -f <pattern>` が何か見つけたか(ffmpeg の孤児チェック用)
+/// `pgrep -f <pattern>` が何か見つけたか(ffmpeg の孤児チェック用)。
+/// Windows には pgrep が無い。常に false を返すと孤児チェックが空振りで通るので、定義しない
+#[cfg(unix)]
 fn process_exists(pattern: &str) -> bool {
     Command::new("pgrep")
         .args(["-f", pattern])
@@ -254,7 +265,8 @@ fn env_model_dir_is_used_when_model_dir_omitted() {
     );
     let err = e.wait_for("error", Duration::from_secs(60));
     let text = err["text"].as_str().unwrap();
-    assert!(text.contains("/nonexistent/env_model/model.bin"), "{text}");
+    let expected = std::path::absolute("/nonexistent/env_model").unwrap().join("model.bin");
+    assert!(text.contains(&expected.display().to_string()), "{text}");
     assert!(text.contains("環境変数 ATTENTION_MODEL_DIR"), "{text}");
     e.close_stdin();
     let code = e.finish(Duration::from_secs(20)).expect("終了しない");
@@ -275,7 +287,8 @@ fn explicit_model_dir_beats_env() {
     );
     let err = e.wait_for("error", Duration::from_secs(60));
     let text = err["text"].as_str().unwrap();
-    assert!(text.contains("/nonexistent/explicit_model/model.bin"), "{text}");
+    let expected = std::path::absolute("/nonexistent/explicit_model").unwrap().join("model.bin");
+    assert!(text.contains(&expected.display().to_string()), "{text}");
     assert!(!text.contains("env_model"), "{text}");
     assert!(text.contains("明示的な指定"), "{text}");
     e.close_stdin();
@@ -341,6 +354,7 @@ fn file_input_end_to_end() {
     let pv = e.events.iter().find(|v| v["type"] == "preview").unwrap();
     assert_eq!(pv["width"], 640);
     assert!(pv["jpeg_b64"].as_str().unwrap().len() > 1000);
+    #[cfg(unix)]
     assert!(!process_exists(&video.display().to_string()), "動画用の ffmpeg が残っている");
 }
 
@@ -369,17 +383,20 @@ fn stdin_eof_during_file_playback_cleans_up() {
     eprintln!("EOF から終了まで {:.2}s", t0.elapsed().as_secs_f64());
     assert_eq!(code, 0);
     assert_eq!(e.types().last().unwrap(), "stopped");
+    #[cfg(unix)]
     assert!(!process_exists(&video.display().to_string()), "ffmpeg が残っている");
 }
 
 /// 偽の ffmpeg(引数を無視してただ寝る)を置いたディレクトリ。カメラを開かずにカメラ経路の後始末を確かめる。
 /// 寝る秒数を固有の値にして、`pgrep -f` で孤児を探せるようにする
+#[cfg(unix)]
 fn fake_ffmpeg_dir(tag: &str, sleep_secs: u32) -> PathBuf {
     fake_ffmpeg_dir_with_marker(tag, sleep_secs, None)
 }
 
 /// `marker` を渡すと、偽の ffmpeg は起動した印としてそのファイルを作ってから寝る
 /// (「ffmpeg が一度も起動されなかった」ことを、プロセスの有無ではなくファイルで確かめるため)
+#[cfg(unix)]
 fn fake_ffmpeg_dir_with_marker(tag: &str, sleep_secs: u32, marker: Option<&Path>) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fake_ffmpeg_{}_{}", tag, std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -395,6 +412,7 @@ fn fake_ffmpeg_dir_with_marker(tag: &str, sleep_secs: u32, marker: Option<&Path>
 
 /// カメラ経路: 偽の ffmpeg(映像を一切出さない = 1 枚目を待ち続ける最悪のケース)で、
 /// 終了のきっかけごとに「エンジンが終わり、ffmpeg が残らない」ことを確かめる
+#[cfg(unix)]
 fn camera_cleanup(tag: &str, sleep_secs: u32, trigger: &str) {
     if !models_present() {
         eprintln!("skip: モデルが無い");
@@ -435,18 +453,21 @@ fn camera_cleanup(tag: &str, sleep_secs: u32, trigger: &str) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn camera_path_cleans_up_on_stdin_eof() {
     camera_cleanup("eof", 987_651, "eof");
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn camera_path_cleans_up_on_quit_command() {
     camera_cleanup("quit", 987_652, "quit");
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn camera_path_cleans_up_on_sigterm() {
@@ -454,6 +475,7 @@ fn camera_path_cleans_up_on_sigterm() {
 }
 
 // Ctrl+C(SIGINT)でも、SIGTERM と同じ後始末をして正常終了し、ffmpeg が残らない
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn camera_path_cleans_up_on_sigint() {
@@ -462,6 +484,7 @@ fn camera_path_cleans_up_on_sigint() {
 
 // 終了要求(quit)が start のすぐあとに来ていたら、モデル読み込みのあとでもカメラ(ffmpeg)を起動しない。
 // 偽の ffmpeg は起動したら印のファイルを作るので、それが作られないことを見る
+#[cfg(unix)]
 #[test]
 fn quit_right_after_start_never_launches_ffmpeg() {
     if !models_present() {
@@ -489,6 +512,7 @@ fn quit_right_after_start_never_launches_ffmpeg() {
 
 // エンジンが後始末なしで死んでも(kill -9)、カメラ用 ffmpeg が生きたままでも、画面側(読み手)に EOF が届く。
 // JSON 用の fd に FD_CLOEXEC が付いていないと、ffmpeg が書き込み口を引き継いで EOF が永遠に来ない
+#[cfg(unix)]
 #[test]
 fn json_pipe_reaches_eof_after_engine_is_killed_even_if_ffmpeg_lives() {
     if !models_present() {
@@ -625,6 +649,7 @@ fn capture_start_line(source: Value, data: &Path, countdown: f64) -> String {
 }
 
 // モデル不要: 登録先が無い / words.tsv が無い撮影モードは、カメラを開く前に error で終わり、何も作らない
+#[cfg(unix)]
 #[test]
 fn capture_start_with_a_bad_data_dir_fails_without_creating_anything() {
     let root = capture_scratch("baddir");
@@ -661,6 +686,7 @@ fn capture_start_with_a_bad_data_dir_fails_without_creating_anything() {
 }
 
 /// 撮影モードの終了のきっかけごとに、(映像が来ない最悪のカメラでも)ffmpeg が残らず、一時領域が消えることを確かめる
+#[cfg(unix)]
 fn capture_camera_cleanup(tag: &str, sleep_secs: u32, trigger: &str) {
     if !hand_models_present() {
         eprintln!("skip: モデルが無い");
@@ -706,16 +732,19 @@ fn capture_camera_cleanup(tag: &str, sleep_secs: u32, trigger: &str) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
 #[test]
 fn capture_camera_path_cleans_up_on_stdin_eof() {
     capture_camera_cleanup("capeof", 987_661, "eof");
 }
 
+#[cfg(unix)]
 #[test]
 fn capture_camera_path_cleans_up_on_quit_command() {
     capture_camera_cleanup("capquit", 987_662, "quit");
 }
 
+#[cfg(unix)]
 #[test]
 fn capture_camera_path_cleans_up_on_sigterm() {
     capture_camera_cleanup("capterm", 987_663, "sigterm");
@@ -723,6 +752,7 @@ fn capture_camera_path_cleans_up_on_sigterm() {
 
 // 境界: ライブ認識モードで start → toggle → quit を流しても、一時領域にも登録先にもファイルが増えない
 // (撮影用のコマンドを送っても、録画も保存も始まらない)
+#[cfg(unix)]
 #[test]
 fn live_mode_never_writes_to_temp_or_data_dir() {
     if !models_present() {
@@ -901,10 +931,13 @@ fn capture_file_input_end_to_end() {
     assert_eq!(e.types().last().unwrap(), "stopped");
     std::thread::sleep(Duration::from_millis(300));
     // pgrep -f は親シェルのコマンド行にもマッチしうるので、このテストの ffmpeg にしか現れない引数と組み合わせて探す
-    let input_pat = format!("-re -stream_loop -1 -i {}", video.display());
-    let encoder_pat = format!("rawvideo.*{}", tmp_dir.display());
-    assert!(!process_exists(&input_pat), "入力動画用の ffmpeg が残っている");
-    assert!(!process_exists(&encoder_pat), "録画用の ffmpeg が残っている");
+    #[cfg(unix)]
+    {
+        let input_pat = format!("-re -stream_loop -1 -i {}", video.display());
+        let encoder_pat = format!("rawvideo.*{}", tmp_dir.display());
+        assert!(!process_exists(&input_pat), "入力動画用の ffmpeg が残っている");
+        assert!(!process_exists(&encoder_pat), "録画用の ffmpeg が残っている");
+    }
     assert!(!tmp_dir.exists(), "一時領域が残っている");
     let _ = std::fs::remove_dir_all(root);
 }

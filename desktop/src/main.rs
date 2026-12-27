@@ -12,6 +12,10 @@
 //! - 非同期の処理(`cx.spawn_in`)は UI スレッド上で動く。重い処理や待ち受けは別スレッド(engine.rs)で行い、
 //!   ここでは一定間隔で結果を取り出すだけにして、UI を止めない。
 
+// release の Windows では「画面のアプリ」として作り、ダブルクリックで起動しても黒いコンソール窓を出さない。
+// (debug は従来どおり。ターミナルから起動した release の診断出力は `attach_parent_console` で残す)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod capture_guide;
 #[cfg(test)]
 mod capture_guide_tests;
@@ -1608,7 +1612,22 @@ mod window_size_tests {
     }
 }
 
+/// 画面のアプリとして作った release でも、ターミナルから起動したときは診断出力をそのターミナルに出す。
+/// 出力先が既にある(ファイルやパイプへ渡している)ときは変えない
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE};
+    // SAFETY: どちらも整数を渡すだけ。ダブルクリックでの起動では親にコンソールが無く、失敗するだけで害は無い
+    unsafe {
+        if GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     Application::new().run(|cx: &mut App| {
         // gpui-component の部品を使う前に必ず呼ぶ
         gpui_component::init(cx);

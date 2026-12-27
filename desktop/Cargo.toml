@@ -29,11 +29,13 @@ anyhow = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# Job Object(エンジンと孫の ffmpeg をまとめて止める)と、コンソール窓を出さない指定に使う。
+# Job Object(エンジンと孫の ffmpeg をまとめて止める)と、コンソール窓を出さない指定、
+# 起動元ターミナルへの診断出力に使う。
 # Cargo.lock に既にある版に合わせ、使う feature だけを有効にする
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

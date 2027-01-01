@@ -562,6 +562,8 @@ pub(super) trait HandObserver {
 
 /// 実際の手検出。認識モデルは読み込まない(`Engine` と違い、`Predictor` を持たない)
 struct HandOnly {
+    /// 抜けた手を直前の位置から補う
+    tracker: crate::hand_tracker::HandTracker,
     palm: Session,
     hand: Session,
     anchors: Vec<[f32; 2]>,
@@ -577,6 +579,7 @@ impl HandOnly {
             .commit_from_file(HAND_MODEL)
             .with_context(|| format!("failed to load hand model: {}", HAND_MODEL))?;
         Ok(Self {
+            tracker: crate::hand_tracker::HandTracker::from_env(),
             palm,
             hand,
             anchors: load_palm_anchors(),
@@ -589,7 +592,7 @@ impl HandObserver for HandOnly {
     fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation> {
         let h = frame.shape()[0] as f32;
         let w = frame.shape()[1] as f32;
-        let (feature, left, right) = infer_frame_feature(
+        let (feature, left, right) = infer_frame_feature_tracked(
             frame,
             &mut self.palm,
             &mut self.hand,
@@ -598,6 +601,7 @@ impl HandObserver for HandOnly {
             h,
             self.roi,
             None,
+            &mut self.tracker,
         )?;
         Ok(Observation { feature, left, right })
     }

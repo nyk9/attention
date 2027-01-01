@@ -1543,9 +1543,10 @@ fn infer_frame_feature_tracked(
     roi_mode: PalmRoiMode,
     person: Option<&mut PersonDetector>,
     tracker: &mut hand_tracker::HandTracker,
+    t: f64,
 ) -> Result<([f32; DICT_FEATURE_DIM], bool, bool)> {
     let hands = detect_frame_hands(frame, palm_session, hand_session, palm_anchors, roi_mode, person)?;
-    let hands = tracker.step(hands, |b| run_hand_landmark_unthresholded(hand_session, frame, b))?;
+    let hands = tracker.step(hands, t, |b| run_hand_landmark_unthresholded(hand_session, frame, b))?;
     Ok(frame_hand_feature(&hands, width, height))
 }
 

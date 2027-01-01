@@ -766,7 +766,7 @@ fn live_track_compare() {
     let mut palm = Session::builder().unwrap().commit_from_file(PALM_MODEL).unwrap();
     let mut hand = Session::builder().unwrap().commit_from_file(HAND_MODEL).unwrap();
     for video in &videos {
-        let (info, _) = fps_of(video);
+        let (info, fps) = fps_of(video);
         let dir = video.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy().to_string();
         let name = format!("{}_{}", dir, video.file_stem().unwrap().to_string_lossy());
         let mut tracker = hand_tracker::HandTracker::default();
@@ -776,7 +776,7 @@ fn live_track_compare() {
             let t_detect = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = std::time::Instant::now();
             let mut runs = 0;
-            let after = tracker.step(before.clone(), |b| {
+            let after = tracker.step(before.clone(), i as f64 / fps as f64, |b| {
                 runs += 1;
                 run_hand_landmark_unthresholded(&mut hand, &frame, b)
             })?;

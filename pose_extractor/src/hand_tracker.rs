@@ -5,6 +5,7 @@
 //!
 //! - Palm 検出は毎フレーム行う(大きく動いた手は Palm の方が正確なため、置き換えはしない)
 //! - 補った手も presence の閾値を毎回通す。直前の座標を写して「手あり」にすることはない
+//! - Palm の裏付けなしで補い続ける長さには上限がある(`MAX_FILL_SECS`、手ごと)
 //! - **build-dict・撮影の合否判定では使わない**(学習用の特徴量を変えないため)
 
 use crate::{normalize_radians, Hand, HandLandmarkPoint, PalmBox, HAND_CONF_THRESHOLD, HAND_CROP_ENLARGE, HAND_CROP_SHIFT_Y};
@@ -15,6 +16,9 @@ pub(crate) const TRACKING_ENV: &str = "ATTENTION_HAND_TRACKING";
 
 /// 1 フレームで扱う手の最大数(`frame_hand_feature` と同じ)
 const MAX_HANDS: usize = 2;
+/// Palm で最後に見つかった時刻から、補い続けてよい長さ(秒)。
+/// 手でない場所に乗った骨格が presence を通り続けると、上限が無ければ残り続けるため
+const MAX_FILL_SECS: f64 = 1.5;
 /// 直前の手と今の手を同じ手とみなす、中心間の距離の上限(手の大きさに対する比)
 const MATCH_DIST: f32 = 1.5;
 /// 補った手が、既にある手と同じ手(二重検出)とみなす中心間の距離(手の大きさに対する比)。
@@ -28,47 +32,93 @@ const TRACK_SHIFT_Y: f32 = -0.1;
 /// クロップの範囲を決める点(開閉で大きく動く指先側を除く)
 const TRACK_POINTS: [usize; 12] = [0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18];
 
+/// 追っている手と、最後に Palm で見つかった時刻(秒)
+struct Track {
+    hand: Hand,
+    palm_t: f64,
+}
+
 #[derive(Default)]
 pub(crate) struct HandTracker {
-    prev: Vec<Hand>,
+    prev: Vec<Track>,
+    /// 直前のフレームの時刻(秒)
+    last_t: f64,
     disabled: bool,
 }
 
 impl HandTracker {
     pub(crate) fn from_env() -> Self {
         Self {
-            prev: Vec::new(),
             disabled: std::env::var(TRACKING_ENV).is_ok_and(|v| v.trim() == "0"),
+            ..Default::default()
         }
     }
 
     /// Palm 由来の手(presence の閾値を通ったもの)を受け取り、抜けた手を補って返す。
+    /// `t` は入力の時刻(秒。カメラは受信時刻、動画は動画内の時刻)。
     /// `run` は、枠を渡すと Hand を実行する(閾値未満でも返す)。
     pub(crate) fn step(
         &mut self,
         mut hands: Vec<Hand>,
+        t: f64,
         mut run: impl FnMut(&PalmBox) -> Result<Hand>,
     ) -> Result<Vec<Hand>> {
         if self.disabled {
             return Ok(hands);
         }
-        for p in unmatched(&self.prev, &hands) {
+        // 時刻が戻ったら別の映像なので、追っていた手は捨てる
+        if t < self.last_t {
+            self.prev.clear();
+        }
+        self.last_t = t;
+        let prev_hands: Vec<Hand> = self.prev.iter().map(|p| p.hand.clone()).collect();
+        let mut palm_ts = vec![t; hands.len()];
+        for i in unmatched(&prev_hands, &hands) {
             if hands.len() >= MAX_HANDS {
                 break;
             }
-            let p = &self.prev[p];
-            let t = run(&palm_from_landmarks(&p.landmarks))?;
-            if acceptable(&t, p, &hands) {
-                hands.push(t);
+            let palm_t = self.prev[i].palm_t;
+            if t - palm_t > MAX_FILL_SECS {
+                continue;
+            }
+            let p = &prev_hands[i];
+            let found = run(&palm_from_landmarks(&p.landmarks))?;
+            if acceptable(&found, p, &hands) {
+                hands.push(found);
+                palm_ts.push(palm_t);
             }
         }
-        // 次のフレームで追うのは、特徴量に入る手(presence の高い順に 2 本)だけ
-        let mut next = hands.clone();
-        next.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        next.truncate(MAX_HANDS);
-        self.prev = next;
+        self.prev = hands
+            .iter()
+            .zip(palm_ts)
+            .map(|(h, palm_t)| Track { hand: h.clone(), palm_t })
+            .collect();
+        self.remember(&hands);
         Ok(hands)
     }
+
+    /// 次のフレームで追う手を覚える。追跡の後で手を足した場合は、足した一覧で呼び直せる。
+    /// 既に覚えている手は「最後に Palm で見つかった時刻」を引き継ぎ(上限が延びないように)、
+    /// 新しい手は今の時刻にする
+    fn remember(&mut self, hands: &[Hand]) {
+        let mut next: Vec<Track> = hands
+            .iter()
+            .map(|h| {
+                let known = self.prev.iter().find(|p| same_hand(&p.hand, h));
+                Track { hand: h.clone(), palm_t: known.map_or(self.last_t, |p| p.palm_t) }
+            })
+            .collect();
+        // 追うのは、特徴量に入る手(presence の高い順に 2 本)だけ
+        next.sort_by(|a, b| b.hand.confidence.total_cmp(&a.hand.confidence));
+        next.truncate(MAX_HANDS);
+        self.prev = next;
+    }
+}
+
+/// 同じ検出結果そのものか(手首の座標と presence が一致)
+fn same_hand(a: &Hand, b: &Hand) -> bool {
+    let (p, q) = (&a.landmarks[0], &b.landmarks[0]);
+    (p.x, p.y, a.confidence) == (q.x, q.y, b.confidence)
 }
 
 /// 直前の手のうち、今の手と対応が付かなかったものの添字。近い組から 1 対 1 で対応させる
@@ -192,44 +242,44 @@ mod tests {
     #[test]
     fn no_extra_inference_when_hand_is_still_detected() {
         let mut t = HandTracker::default();
-        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
-        let out = t.step(vec![hand(130.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        let out = t.step(vec![hand(130.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
         assert_eq!(out.len(), 1);
     }
 
     #[test]
     fn missing_hand_is_filled_and_chained() {
         let mut t = HandTracker::default();
-        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
-        let out = t.step(vec![], |_| Ok(hand(110.0, 300.0, 100.0, 0.8))).unwrap();
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        let out = t.step(vec![], 0.0, |_| Ok(hand(110.0, 300.0, 100.0, 0.8))).unwrap();
         assert_eq!(out.len(), 1);
         // 補った手をさらに次で追える
-        assert_eq!(t.step(vec![], |_| Ok(hand(120.0, 300.0, 100.0, 0.8))).unwrap().len(), 1);
+        assert_eq!(t.step(vec![], 0.0, |_| Ok(hand(120.0, 300.0, 100.0, 0.8))).unwrap().len(), 1);
     }
 
     #[test]
     fn low_presence_ends_the_track() {
         let mut t = HandTracker::default();
-        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
-        assert!(t.step(vec![], |_| Ok(hand(100.0, 300.0, 100.0, 0.49))).unwrap().is_empty());
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        assert!(t.step(vec![], 0.0, |_| Ok(hand(100.0, 300.0, 100.0, 0.49))).unwrap().is_empty());
         // 一度切れたら、もう追わない
-        assert!(t.step(vec![], must_not_run).unwrap().is_empty());
+        assert!(t.step(vec![], 0.0, must_not_run).unwrap().is_empty());
     }
 
     #[test]
     fn filled_hand_that_lands_on_the_other_hand_is_dropped() {
         let mut t = HandTracker::default();
         let (a, b) = (hand(100.0, 300.0, 100.0, 0.9), hand(260.0, 300.0, 100.0, 0.9));
-        t.step(vec![a.clone(), b], must_not_run).unwrap();
-        let out = t.step(vec![a.clone()], |_| Ok(a.clone())).unwrap();
+        t.step(vec![a.clone(), b], 0.0, must_not_run).unwrap();
+        let out = t.step(vec![a.clone()], 0.0, |_| Ok(a.clone())).unwrap();
         assert_eq!(out.len(), 1);
     }
 
     #[test]
     fn size_jump_is_rejected() {
         let mut t = HandTracker::default();
-        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
-        assert!(t.step(vec![], |_| Ok(hand(100.0, 300.0, 30.0, 0.9))).unwrap().is_empty());
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        assert!(t.step(vec![], 0.0, |_| Ok(hand(100.0, 300.0, 30.0, 0.9))).unwrap().is_empty());
     }
 
     #[test]
@@ -242,8 +292,8 @@ mod tests {
     #[test]
     fn disabled_tracker_passes_hands_through() {
         let mut t = HandTracker { disabled: true, ..Default::default() };
-        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], must_not_run).unwrap();
-        assert!(t.step(vec![], must_not_run).unwrap().is_empty());
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        assert!(t.step(vec![], 0.0, must_not_run).unwrap().is_empty());
     }
 
     /// 枠から作られる実際のクロップが、手の向きによらず手全体を含む
@@ -264,5 +314,70 @@ mod tests {
                 assert!(u.abs().max(v.abs()) < pre.crop_size / 2.0, "{deg}度でクロップから出た");
             }
         }
+    }
+
+    /// 手が 1 本いる状態から、Palm なしで `dt` 秒おきに補い、補えた最後の時刻を返す
+    fn last_filled_time(dt: f64) -> f64 {
+        let mut t = HandTracker::default();
+        let a = hand(100.0, 300.0, 100.0, 0.9);
+        t.step(vec![a.clone()], 0.0, must_not_run).unwrap();
+        let mut last = 0.0;
+        for i in 1..100 {
+            let now = i as f64 * dt;
+            if t.step(vec![], now, |_| Ok(a.clone())).unwrap().is_empty() {
+                break;
+            }
+            last = now;
+        }
+        last
+    }
+
+    #[test]
+    fn fill_stops_after_the_limit_at_any_frame_rate() {
+        assert_eq!(last_filled_time(0.125), MAX_FILL_SECS);
+        assert_eq!(last_filled_time(0.5), MAX_FILL_SECS);
+        // 上限を超えたら Hand も実行せず、その後も復活しない
+        let mut t = HandTracker::default();
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 0.0, must_not_run).unwrap();
+        assert!(t.step(vec![], MAX_FILL_SECS + 0.1, must_not_run).unwrap().is_empty());
+        assert!(t.step(vec![], MAX_FILL_SECS + 0.2, must_not_run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn palm_detection_resets_the_limit() {
+        let mut t = HandTracker::default();
+        let a = hand(100.0, 300.0, 100.0, 0.9);
+        t.step(vec![a.clone()], 0.0, must_not_run).unwrap();
+        t.step(vec![], 1.0, |_| Ok(a.clone())).unwrap();
+        t.step(vec![a.clone()], 1.4, must_not_run).unwrap();
+        assert_eq!(t.step(vec![], 2.8, |_| Ok(a.clone())).unwrap().len(), 1);
+        assert!(t.step(vec![], 3.0, must_not_run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn limit_is_counted_per_hand() {
+        // a は Palm で見つかり続け、b は補完だけが続く
+        let mut t = HandTracker::default();
+        let (a, b) = (hand(100.0, 300.0, 100.0, 0.9), hand(400.0, 300.0, 100.0, 0.9));
+        t.step(vec![a.clone(), b.clone()], 0.0, must_not_run).unwrap();
+        assert_eq!(t.step(vec![a.clone()], 1.0, |_| Ok(b.clone())).unwrap().len(), 2);
+        assert_eq!(t.step(vec![a.clone()], 2.0, must_not_run).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn time_going_backwards_drops_the_tracks() {
+        let mut t = HandTracker::default();
+        t.step(vec![hand(100.0, 300.0, 100.0, 0.9)], 5.0, must_not_run).unwrap();
+        assert!(t.step(vec![], 0.0, must_not_run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remembering_again_does_not_extend_the_limit() {
+        let mut t = HandTracker::default();
+        let a = hand(100.0, 300.0, 100.0, 0.9);
+        t.step(vec![a.clone()], 0.0, must_not_run).unwrap();
+        let out = t.step(vec![], 1.0, |_| Ok(a.clone())).unwrap();
+        t.remember(&out);
+        assert!(t.step(vec![], 1.6, must_not_run).unwrap().is_empty());
     }
 }

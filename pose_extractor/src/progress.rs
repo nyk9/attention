@@ -812,7 +812,15 @@ pub(crate) fn move_file(src: &Path, dest: &Path) -> Result<()> {
     }
     std::fs::copy(src, dest)
         .with_context(|| format!("copy {} -> {}", src.display(), dest.display()))?;
-    std::fs::remove_file(src).with_context(|| format!("remove {}", src.display()))?;
+    if let Err(e) = std::fs::remove_file(src) {
+        // 元を消せない(Windows では、録画ソフトが開いたままのファイルは消せない)ときは、
+        // コピーの方を消して「移していない」状態に戻す(二重に残さない)
+        // ただし元がもう無いなら、コピーが唯一の録画なので消さない
+        if src.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        return Err(e).with_context(|| format!("remove {}", src.display()));
+    }
     Ok(())
 }
 
@@ -854,6 +862,7 @@ fn ingest(
                 "copy",
                 &dest.to_string_lossy(),
             ])
+            .stdin(std::process::Stdio::null())
             .status();
         match status {
             Ok(s) if s.success() => {

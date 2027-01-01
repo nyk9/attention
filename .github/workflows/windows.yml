@@ -1,0 +1,102 @@
+# Windows で、デスクトップアプリとエンジンのビルド・テスト・起動を確かめる。
+# このリポジトリは公開なので、撮影データ・学習済みモデル・語リストは使わない。使うのは公開の ONNX と、
+# MediaPipe の公開テスト画像(手だけの写真)から作った動画だけ。
+# そのため、認識モデルを使うライブ認識とクイズの通しは、ここでは確かめられない。
+name: windows
+
+on:
+  pull_request:
+    paths: ["desktop/**", "pose_extractor/**", "transformer_burn/**", ".github/workflows/windows.yml"]
+  push:
+    branches: [main]
+    paths: ["desktop/**", "pose_extractor/**", "transformer_burn/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  engine:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pose_extractor
+          cache-on-failure: true
+      - name: ffmpeg・ONNX・手の動画を用意する
+        shell: pwsh
+        run: ./.github/windows-assets.ps1
+      - name: ビルド
+        working-directory: pose_extractor
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: pose_extractor/target/release/pose-extract.exe
+          retention-days: 7
+      - name: テスト
+        working-directory: pose_extractor
+        run: cargo test --release
+      - name: 撮影の通し(動画入力 → 録画 → 判定 → 採用)
+        working-directory: pose_extractor
+        run: cargo test --release --test engine_json_binary capture_ -- --ignored --nocapture
+
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          cache-on-failure: true
+      - name: ビルド
+        working-directory: desktop
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: desktop/target/release/attention-app.exe
+          retention-days: 7
+      - name: テスト
+        working-directory: desktop
+        run: cargo test --release --locked
+
+  smoke:
+    needs: [engine, desktop]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: pose_extractor/target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop
+          path: desktop/target/release
+      - name: ffmpeg・ONNX・手の動画を用意する
+        shell: pwsh
+        run: ./.github/windows-assets.ps1
+      - name: アプリを起動して撮影を通す
+        shell: pwsh
+        run: ./.github/windows-smoke.ps1
+      - name: カメラ入力を通す(仮想カメラ)
+        shell: pwsh
+        run: ./.github/windows-camera.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke
+          path: smoke/*.*
+          retention-days: 7

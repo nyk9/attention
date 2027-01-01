@@ -4,7 +4,7 @@ BlazePose ONNX を使った動画→姿勢ランドマーク抽出ツールの�
 
 ## 前提
 
-- macOS / Linux のターミナルから起動
+- macOS / Linux のターミナルから起動(Windows のカメラ指定は下の「Windows でのカメラ指定」)
 - `ffmpeg` / `ffprobe` がインストール済み(`brew install ffmpeg`)
 - BlazePose ONNX モデルが `pose_extractor/models/blazepose_full.onnx` に配置されている
   (Hugging Face `opencv/pose_estimation_mediapipe` から取得、5.3MB、git管理外)
@@ -122,6 +122,25 @@ iPhone で撮った `.MOV` も AirDrop でこのディレクトリに入れれ�
     に縮退する**(詳細は `docs/experiments/person-detection-roi.md`)。
     人物が検出できなかったフレームはフレーム全体へフォールバックする
 - **出力ファイル**: 空欄で stdout、パス指定でそのファイルに書き出し
+
+## Windows でのカメラ指定
+
+カメラを使う機能(ライブ認識・撮影モード)は、Windows では ffmpeg の dshow で開きます
+(`ffmpeg.exe` / `ffprobe.exe` を PATH に置いてください)。
+
+- 指定は **番号**(映像デバイスを一覧の順に 0 から数える。既定は `0`)か **名前**(例: `Integrated Camera`)
+- デバイス一覧の出し方(最後にエラーが出て終わるのが正常です):
+
+  ```
+  ffmpeg -hide_banner -f dshow -list_devices true -i dummy
+  ```
+
+- 種類が `(none)` と出るもの(一部の仮想カメラ)は番号に数えないので、名前で指定してください
+- 名前に `:` が含まれるカメラは、番号か一覧の "Alternative name" で指定してください(名前のままでも、一覧から置き換えます)
+- アプリ(desktop)から指定するときは、環境変数 `ATTENTION_CAMERA_DEVICE` に番号か名前を入れます
+- 映像が来ないときは 設定 → プライバシーとセキュリティ → カメラ で「カメラ アクセス」と
+  「デスクトップ アプリがカメラにアクセスできるようにする」を確認してください
+- カメラは 1920x1080 / 30fps に対応している必要があります
 
 ## 出力スキーマ
 

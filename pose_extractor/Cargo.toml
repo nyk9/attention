@@ -8,7 +8,11 @@ name = "pose-extract"
 path = "src/main.rs"
 
 [dependencies]
-ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+# 版を固定する(=)。Cargo.lock は git に入っていないので、固定しないと新しい rc が選ばれ、API の変更で
+# ビルドできない(2.0.0-rc.15 で確認)
+# 既定の機能から copy-dylibs だけを外している。Windows で DirectML.dll を target に写す機能だが、
+# 新しい Cargo では中間ファイルの置き場所が変わり、写し先が見つからずビルドが止まる(CPU 推論なので DLL は使わない)
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"] }
 ndarray = "0.16"
 image = "0.25"
 dialoguer = "0.11"
@@ -20,3 +24,6 @@ chrono = "0.4"
 # default-features = false で wgpu(+autodiff)を外し、CPU 推論経路(burn/ndarray)
 # だけを取り込む。これで Burn の wgpu バックエンド一式のビルドを回避し軽量化する。
 transformer_burn = { path = "../transformer_burn", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"

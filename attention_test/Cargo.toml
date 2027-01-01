@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 proconio = "0.5.0"
+
+[profile.dev]
+debug = "line-tables-only"

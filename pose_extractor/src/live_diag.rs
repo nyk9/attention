@@ -557,7 +557,7 @@ fn live_diag_report() {
         _ => PalmRoiMode::FullFrame,
     };
     let videos: Vec<PathBuf> = match std::env::var("LIVE_DIAG_VIDEOS") {
-        Ok(v) => v.split(':').map(PathBuf::from).collect(),
+        Ok(v) => std::env::split_paths(&v).collect(),
         Err(_) => crate::tests::sample_raw_jsl_takes(16),
     };
     if videos.is_empty() {
@@ -638,7 +638,7 @@ fn live_diag_timing() {
         _ => PalmRoiMode::FullFrame,
     };
     let videos: Vec<PathBuf> = match std::env::var("LIVE_DIAG_VIDEOS") {
-        Ok(v) => v.split(':').map(PathBuf::from).collect(),
+        Ok(v) => std::env::split_paths(&v).collect(),
         Err(_) => crate::tests::sample_raw_jsl_takes(16),
     };
     let anchors = load_palm_anchors();

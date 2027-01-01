@@ -12,7 +12,7 @@
 
 - **撮影**: `index.tsv` の ng 以外は **525/740**(2026-10-18 に15本追加。word_id 052 が10本、053 が5本、054〜074 は0本)。残り215テイク
 - **認識モデル**: `rec_t10_full`(51語・510テイク)のまま。74語の評価は未実施
-- **デスクトップアプリ**: クイズモード(#22、#25)と Windows 対応(#27)をマージ。Windows は CI で確認済み。実機は PR #27 のチェック欄では確認済み、PR の概要と `docs/windows-setup.md` は「未確認」のまま
+- **デスクトップアプリ**: クイズモード(#22、#25)と Windows 対応(#27)をマージ。Windows は CI と実機(ユーザーが確認、2027-01-01 本人に確認)で確認済み
 - **ライブ経路**: 手検出を診断(#23、`experiments/live-hand-tracking-diag.md`)。Palm 前処理を出力ビット一致のまま高速化(#24、前処理単体 8.4→1.2 ms。実カメラは未確認。`experiments/palm-preprocess-speedup.md`)
 - **ライブの既定モデル**(#18、2026-10-14 マージ): `rec_t10_full` に変更し、`ATTENTION_MODEL_DIR` で上書き可能
 - **10-12〜14 の実験**: 片手テイクのスロットを多数決で揃える後処理は精度差の証拠なし(`experiments/hand-slot-majority.md`)。学習時間は総テイク数にほぼ比例(`experiments/cost-scaling.md`)

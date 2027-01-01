@@ -297,7 +297,7 @@ pipe-v2 基準(top-1 70% / top-5 90%)には未達だが、朝の 27-29% / 51-65%
 - **ライブ経路の手検出の診断と lan_handoff(#23)**: 16本・同一人物・同一環境で、途切れは手あり区間の約2%、左右スロットの入れ替わりは約5〜8%(精度への影響は未測定。`docs/experiments/live-hand-tracking-diag.md`)。`lan_handoff` は main に入った
 - **Palm 前処理の高速化(#24)**: 出力はビット一致で、前処理単体の中央値 8.4→1.2 ms(Mac M2、full-frame)。動画デコードと並走する条件では改善がはっきりしない。実カメラと Windows は未確認(`docs/experiments/palm-preprocess-speedup.md`)
 - **discuss スキル(#26)**
-- **デスクトップアプリの Windows 対応(#27、2027-01-01 マージ)**: GitHub Actions の Windows でビルド・テスト・起動を確認。実機については、PR 本文のチェック欄は確認済みになっている一方、同じ本文の概要と `docs/windows-setup.md` は「未確認」のままで、記述が食い違っている
+- **デスクトップアプリの Windows 対応(#27、2027-01-01 マージ)**: GitHub Actions の Windows でビルド・テスト・起動を確認。実機(本物のカメラ、ライブ認識、クイズ、`docs/windows-setup.md` のチェックリスト)もユーザーが確認済み(2027-01-01 本人に確認)
 - **web_probe(ブランチ `feature/web-probe`、未マージ)**: Mac のブラウザで確認済み、スマホ実機は未確認
 
 ---

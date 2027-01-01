@@ -405,6 +405,7 @@ fn spawn_capture_reader(
 /// ffmpeg(カメラ / 動画ファイル)を入力元にする。`CameraSource` と同じ作りに、録画への分岐と到着時刻の記録を足したもの
 struct FfmpegInput {
     child: Child,
+    stderr: Option<StderrTail>,
     shared: Arc<(Mutex<LatestSlot>, Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
     start: Instant,
@@ -425,6 +426,7 @@ impl FfmpegInput {
             .spawn()
             .with_context(|| format!("Failed to spawn ffmpeg ({what})"))?;
         let stdout = child.stdout.take().context("ffmpeg stdout not piped")?;
+        let stderr = child.stderr.take().map(StderrTail::spawn);
         let start = Instant::now();
         let shared = Arc::new((
             Mutex::new(LatestSlot {
@@ -448,6 +450,7 @@ impl FfmpegInput {
         );
         Ok(Self {
             child,
+            stderr,
             shared,
             reader: Some(reader),
             start,
@@ -460,13 +463,11 @@ impl FfmpegInput {
     }
 
     /// 注意: ここで**カメラが起動する**
-    fn open_camera(device: &str) -> Result<Self> {
-        Self::spawn(
-            camera_ffmpeg_args(device),
-            CAMERA_CROP_W as usize,
-            CAMERA_CAPTURE_H as usize,
-            "camera",
-        )
+    /// 2 つ目の戻り値は、標準と違う形式で動かすときの警告
+    fn open_camera(device: &str, cancelled: &dyn Fn() -> bool) -> Result<(Self, Option<String>)> {
+        let (args, notice) = camera_ffmpeg_args(device, cancelled)?;
+        let input = Self::spawn(args, CAMERA_CROP_W as usize, CAMERA_CAPTURE_H as usize, "camera")?;
+        Ok((input, notice))
     }
 
     fn open_file(path: &Path) -> Result<Self> {
@@ -484,11 +485,7 @@ impl FfmpegInput {
         let _ = self.child.kill();
         clear_child_pid();
         let _ = self.child.wait();
-        let mut msg = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut msg);
-        }
-        let msg = msg.trim().to_string();
+        let msg = self.stderr.take().map(StderrTail::finish).unwrap_or_default();
         if msg.is_empty() {
             "(ffmpeg からのメッセージなし)".into()
         } else {
@@ -518,9 +515,15 @@ impl CaptureInput for FfmpegInput {
         drop(s);
         let what = self.what;
         let reason = self.failure_reason();
+        let hint = if what == "camera" {
+            super::camera_permission_hint()
+        } else {
+            ""
+        };
         anyhow::bail!(
-            "入力が止まりました({}。権限・デバイス番号・解像度を確認してください):\n{}",
+            "入力が止まりました({}。権限・デバイス番号・解像度を確認してください{}):\n{}",
             what,
+            hint,
             reason
         )
     }
@@ -1858,7 +1861,7 @@ pub(super) fn serve_capture_real(
 ) -> Result<()> {
     let cfg = config_from_start(start)?;
     let roi = PalmRoiMode::CenterSquare;
-    let parts = match build_real(start, stop, roi) {
+    let parts = match build_real(start, stop, emitter, roi) {
         Ok(p) => p,
         Err(e) if e.downcast_ref::<StopRequested>().is_some() => {
             emitter.send(Event::Stopped { dropped_frames: 0 });
@@ -1869,7 +1872,7 @@ pub(super) fn serve_capture_real(
     serve_capture(rx, emitter, stop, cfg, parts)
 }
 
-fn build_real(start: &StartCmd, stop: &StopFlag, roi: PalmRoiMode) -> Result<CaptureParts> {
+fn build_real(start: &StartCmd, stop: &StopFlag, emitter: &Emitter, roi: PalmRoiMode) -> Result<CaptureParts> {
     let detector = HandOnly::load(roi)?;
     let tmp = TempArea::create()?;
     // ここまでで時間が経っている。終了要求がもう来ていたら、カメラを起動せずに引き返す
@@ -1886,8 +1889,11 @@ fn build_real(start: &StartCmd, stop: &StopFlag, roi: PalmRoiMode) -> Result<Cap
                 anyhow::bail!("camera の device が空です");
             }
             // 注意: ここでカメラが起動する
-            let cam = FfmpegInput::open_camera(&device)?;
+            let (cam, notice) = FfmpegInput::open_camera(&device, &|| stop.is_set())?;
             register_child_pid(cam.child.id());
+            if let Some(notice) = notice {
+                emitter.message("warn", notice);
+            }
             if stop.is_set() {
                 super::json_engine::kill_registered_child();
             }
@@ -2324,7 +2330,11 @@ mod tests {
     fn stale_temp_dirs_of_dead_processes_are_swept_but_live_ones_are_kept() {
         let base = scratch("sweep");
         // 死んだ持ち主: すぐ終わる子プロセスの PID(終了を待ってから使う)
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
         let dead = child.id();
         child.wait().unwrap();
         let stale = base.join(format!("{TEMP_PREFIX}{dead}"));
@@ -2335,7 +2345,17 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         std::fs::write(odd.join("notes.txt"), b"keep me").unwrap();
         // 生きている持ち主(このテストのプロセスの親 = テストランナー)のものは触らない
+        #[cfg(unix)]
         let alive_pid = std::os::unix::process::parent_id();
+        // Windows には親の PID を取る標準の方法が無いので、テストの間だけ生きている子プロセスを使う
+        #[cfg(windows)]
+        let mut alive_child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let alive_pid = alive_child.id();
         assert!(pid_alive(alive_pid));
         let alive = base.join(format!("{TEMP_PREFIX}{alive_pid}"));
         std::fs::create_dir_all(&alive).unwrap();
@@ -2352,6 +2372,11 @@ mod tests {
         assert!(other.join("take-1.mp4").exists());
         assert!(t.dir().is_dir());
         drop(t);
+        #[cfg(windows)]
+        {
+            let _ = alive_child.kill();
+            let _ = alive_child.wait();
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -3094,6 +3119,8 @@ mod tests {
     #[test]
     fn live_path_never_calls_capture() {
         fn non_test_source(full: &str) -> String {
+            // Windows の git は改行を CRLF にして取り出すことがあるので、LF にそろえてから探す
+            let full = full.replace("\r\n", "\n");
             let cut = full.find("\n#[cfg(test)]\nmod tests {").unwrap_or(full.len());
             full[..cut]
                 .lines()

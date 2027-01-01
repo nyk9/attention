@@ -12,6 +12,10 @@
 //! - 非同期の処理(`cx.spawn_in`)は UI スレッド上で動く。重い処理や待ち受けは別スレッド(engine.rs)で行い、
 //!   ここでは一定間隔で結果を取り出すだけにして、UI を止めない。
 
+// release の Windows では「画面のアプリ」として作り、ダブルクリックで起動しても黒いコンソール窓を出さない。
+// (debug は従来どおり。ターミナルから起動した release の診断出力は `attach_parent_console` で残す)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod capture_guide;
 #[cfg(test)]
 mod capture_guide_tests;
@@ -22,6 +26,8 @@ mod protocol;
 mod quiz;
 mod quiz_view;
 mod state;
+#[cfg(windows)]
+mod winjob;
 
 use capture_guide::{hand_run, progress as guide_progress, GuideState};
 use engine::{AppInbox, EngineHandle, EngineLocation, Incoming};
@@ -42,12 +48,22 @@ use state::{format_secs, hands_text, percent, AppMode, AppModel, CapturePhase, L
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// キー操作・メニューの動作(アクション)。スペース = 手動の開始/停止、cmd-q = 終了
+// キー操作・メニューの動作(アクション)。スペース = 手動の開始/停止、cmd-q(Windows は ctrl-q)= 終了
 actions!(attention_app, [ToggleRecording, QuitApp]);
 
 /// 日本語を確実に出すフォント。gpui-component の既定は ".SystemUIFont" だが、
-/// 日本語の字形を Hiragino に固定して見た目を安定させる
+/// 日本語の字形を OS ごとのフォントに固定して見た目を安定させる
+#[cfg(not(windows))]
 const JP_FONT: &str = "Hiragino Sans";
+/// Windows に標準で入っている日本語フォント
+#[cfg(windows)]
+const JP_FONT: &str = "Yu Gothic UI";
+
+/// 終了のキー。Windows の "cmd" は Windows キーになってしまうので ctrl にする
+#[cfg(not(windows))]
+const QUIT_KEY: &str = "cmd-q";
+#[cfg(windows)]
+const QUIT_KEY: &str = "ctrl-q";
 
 /// 開発用の診断出力(標準エラー)を出すか。環境変数 `ATTENTION_APP_DEBUG` が設定されていれば有効。
 /// 映像・特徴量は出さない(イベントの種類と件数、レイアウトの寸法だけ)
@@ -235,8 +251,9 @@ impl LiveApp {
     }
 
     fn start_camera(&mut self, cx: &mut Context<Self>) {
-        // 「カメラで開始」: デバイス "0"。区切り方は開始前に選んだ値のまま(ここで上書きしない)
-        self.start_session(SourceSpec::Camera { device: "0".into() }, cx);
+        // 「カメラで開始」: デバイスは ATTENTION_CAMERA_DEVICE、無ければ "0"。区切り方は開始前に選んだ値のまま(ここで上書きしない)
+        let device = engine::camera_device(std::env::var(engine::CAMERA_DEVICE_ENV).ok().as_deref());
+        self.start_session(SourceSpec::Camera { device }, cx);
     }
 
     /// 停止を要求する(待たない。終了は poll が Exited で気づく)
@@ -848,6 +865,7 @@ impl LiveApp {
             .child(
                 // モード切替(待機中だけ押せる)
                 h_flex()
+                    .flex_wrap() // 幅が足りないとき、右の説明が隣の列の下に隠れないように折り返す
                     .gap_3()
                     .items_center()
                     .child(div().text_size(px(16.)).child("モード"))
@@ -1105,9 +1123,12 @@ fn tone_colors(t: Tone) -> (gpui::Hsla, gpui::Hsla) {
     }
 }
 
-/// パスを折り返せるようにする(`/` の後ろに幅 0 の空白を入れる。表示だけで、中身は変えない)
+/// パスを折り返せるようにする(`/`(Windows は `\` も)の後ろに幅 0 の空白を入れる。表示だけで、中身は変えない)
 fn wrappable_path(p: &str) -> SharedString {
-    SharedString::from(p.replace('/', "/\u{200B}"))
+    let s = p.replace('/', "/\u{200B}");
+    #[cfg(windows)]
+    let s = s.replace('\\', "\\\u{200B}");
+    SharedString::from(s)
 }
 
 impl LiveApp {
@@ -1573,7 +1594,41 @@ fn history_row(r: &Recognized) -> impl IntoElement {
         }))
 }
 
+/// 画面に収まるよう窓を縮める(Windows 用)。拡大率 150% のフル HD は論理サイズが 1280x720 しかなく、
+/// 既定の高さ 800 のまま中央に置くと、タイトルバーと閉じるボタンが画面の外に出るため。
+/// 上下に 48 ずつ、タスクバーと枠の分を空ける
+fn fit_window_size(want: gpui::Size<gpui::Pixels>, display: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
+    size(want.width.min(display.width), want.height.min(display.height - px(96.)))
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::*;
+
+    #[test]
+    fn window_fits_the_display() {
+        let want = size(px(1240.), px(800.));
+        assert_eq!(fit_window_size(want, size(px(1920.), px(1080.))), want);
+        assert_eq!(fit_window_size(want, size(px(1280.), px(720.))), size(px(1240.), px(624.)));
+    }
+}
+
+/// 画面のアプリとして作った release でも、ターミナルから起動したときは診断出力をそのターミナルに出す。
+/// 出力先が既にある(ファイルやパイプへ渡している)ときは変えない
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE};
+    // SAFETY: どちらも整数を渡すだけ。ダブルクリックでの起動では親にコンソールが無く、失敗するだけで害は無い
+    unsafe {
+        if GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     Application::new().run(|cx: &mut App| {
         // gpui-component の部品を使う前に必ず呼ぶ
         gpui_component::init(cx);
@@ -1596,7 +1651,7 @@ fn main() {
 
         cx.bind_keys([
             KeyBinding::new("space", ToggleRecording, Some("LiveApp")),
-            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new(QUIT_KEY, QuitApp, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
 
@@ -1608,7 +1663,13 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        let mut window_size = size(px(1240.), px(800.));
+        if cfg!(windows) {
+            if let Some(display) = cx.primary_display() {
+                window_size = fit_window_size(window_size, display.bounds().size);
+            }
+        }
+        let bounds = Bounds::centered(None, window_size, cx);
         let window = cx
             .open_window(
                 WindowOptions {

@@ -84,7 +84,8 @@ fn capture_guide_sources_have_no_write_apis() {
 fn capture_recording_view_sources_have_no_write_apis() {
     for name in ["capture_rec.rs", "state.rs", "protocol.rs"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
-        let full = std::fs::read_to_string(&path).unwrap();
+        // Windows の git は改行を CRLF にすることがある。下の区切りの検索のため LF にそろえる
+        let full = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         // 各ファイル内のユニットテストは対象外(テストの準備で一時ファイルを作ることがあるため)
         let text = match full.find("\n#[cfg(test)]\nmod tests {") {
             Some(i) => &full[..i],
@@ -108,7 +109,8 @@ fn capture_view_has_no_way_to_record_an_ng_take() {
     assert_eq!(crate::protocol::Command::CaptureAccept.to_line(), r#"{"cmd":"capture_accept"}"#);
     for name in ["capture_rec.rs", "state.rs", "main.rs"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
-        let full = std::fs::read_to_string(&path).unwrap();
+        // Windows の git は改行を CRLF にすることがある。下の区切りの検索のため LF にそろえる
+        let full = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let text = match full.find("\n#[cfg(test)]\nmod tests {") {
             Some(i) => &full[..i],
             None => full.as_str(),

@@ -24,3 +24,6 @@ chrono = "0.4"
 # default-features = false で wgpu(+autodiff)を外し、CPU 推論経路(burn/ndarray)
 # だけを取り込む。これで Burn の wgpu バックエンド一式のビルドを回避し軽量化する。
 transformer_burn = { path = "../transformer_burn", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"

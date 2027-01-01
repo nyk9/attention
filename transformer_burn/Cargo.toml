@@ -25,3 +25,6 @@ csv = "1.3"
 # pose_extractor は default-features = false で取り込み、wgpu を外して軽量化する。
 default = ["wgpu"]
 wgpu = ["burn/wgpu", "burn/autodiff"]
+
+[profile.dev]
+debug = "line-tables-only"

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>手検出 実機検証</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>手検出 実機検証</h1>
+    <p>映像はこの端末の中だけで処理します。保存されるのは計測値と、一致確認の手の座標だけです。</p>
+  </header>
+
+  <section>
+    <label for="mode">実行方式</label>
+    <select id="mode">
+      <option value="wasm1">WASM 1スレッド</option>
+      <option value="wasm4">WASM 4スレッド</option>
+      <option value="webgpu">WebGPU</option>
+    </select>
+    <p id="status" role="status">準備中</p>
+    <p id="error" role="alert" hidden></p>
+  </section>
+
+  <section>
+    <h2>1. 速度</h2>
+    <p>スマホを横向きに固定し、<strong>両手を写したまま</strong>60秒計測します。目安は両手で毎秒7回以上です。</p>
+    <div class="row">
+      <button id="camera" disabled>カメラを開始</button>
+      <button id="measure" disabled>60秒計測</button>
+    </div>
+    <div id="stage" hidden>
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <p id="live"></p>
+    <div id="speed"></div>
+  </section>
+
+  <section id="match" hidden>
+    <h2>2. Mac との一致</h2>
+    <p>Mac で処理済みのフレームをこの端末で処理し、手の座標を比べます。</p>
+    <button id="compare" disabled>一致を確認</button>
+    <div id="matchResult"></div>
+  </section>
+
+  <section>
+    <h2>結果</h2>
+    <button id="copy" disabled>結果をコピー</button>
+    <p id="saved"></p>
+    <pre id="report">まだ計測していません</pre>
+  </section>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>

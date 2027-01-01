@@ -298,7 +298,7 @@ pipe-v2 基準(top-1 70% / top-5 90%)には未達だが、朝の 27-29% / 51-65%
 - **Palm 前処理の高速化(#24)**: 出力はビット一致で、前処理単体の中央値 8.4→1.2 ms(Mac M2、full-frame)。動画デコードと並走する条件では改善がはっきりしない。実カメラと Windows は未確認(`docs/experiments/palm-preprocess-speedup.md`)
 - **discuss スキル(#26)**
 - **デスクトップアプリの Windows 対応(#27、2027-01-01 マージ)**: GitHub Actions の Windows でビルド・テスト・起動を確認。実機(本物のカメラ、ライブ認識、クイズ、`docs/windows-setup.md` のチェックリスト)もユーザーが確認済み(2027-01-01 本人に確認)
-- **web_probe(ブランチ `feature/web-probe`、未マージ)**: Mac のブラウザで確認済み、スマホ実機は未確認
+- **web_probe(スマホのブラウザでの手検出の計測)**: 2027-01-01 に Galaxy S25 で両手 毎秒 6.4〜7.3 回(目安 7 回、各方式1回)。WASM の2方式は検出が Mac と 80/80 枚一致。iPhone は未確認(`docs/experiments/web-probe.md`)
 
 ---
 

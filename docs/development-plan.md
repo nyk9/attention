@@ -17,7 +17,7 @@
 - **ライブの既定モデル**(#18、2026-10-14 マージ): `rec_t10_full` に変更し、`ATTENTION_MODEL_DIR` で上書き可能
 - **10-12〜14 の実験**: 片手テイクのスロットを多数決で揃える後処理は精度差の証拠なし(`experiments/hand-slot-majority.md`)。学習時間は総テイク数にほぼ比例(`experiments/cost-scaling.md`)
 - **その他**: `lan_handoff` を main に追加(#23)、dict に作成環境を記録(#21)、部品Cの語彙表を74語に同期(#20)、スキル追加(#19、#26)
-- **web_probe(ブランチ `feature/web-probe`、未マージ)**: Mac のブラウザで確認済み、スマホ実機は未確認
+- **web_probe(スマホのブラウザでの手検出の計測)**: 2027-01-01 に Galaxy S25 で両手 毎秒 6.4〜7.3 回(目安 7 回、各方式1回)。WASM の2方式は検出が Mac と 80/80 枚一致。iPhone は未確認(`experiments/web-probe.md`)
 
 ### 2026-10-12 時点の記述(当時)
 

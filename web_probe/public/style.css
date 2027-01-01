@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; --line: light-dark(#cfd4da, #3b4148); --accent: light-dark(#0b57d0, #8ab4f8); --on: light-dark(#fff, #10233f); --bad: light-dark(#b3261e, #f2b8b5); }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.6 system-ui, sans-serif; }
+main { max-width: 720px; margin: 0 auto; padding: 16px max(16px, env(safe-area-inset-right)) 48px max(16px, env(safe-area-inset-left)); }
+h1 { font-size: 1.3rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 0 0 4px; }
+p { margin: 4px 0 10px; }
+section { border-top: 1px solid var(--line); padding: 16px 0; }
+label { display: block; font-weight: 600; }
+button, select { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line); }
+button { background: var(--accent); color: var(--on); border-color: transparent; }
+button:disabled { opacity: .45; }
+select { width: 100%; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+#error { color: var(--bad); white-space: pre-wrap; overflow-wrap: anywhere; }
+#stage { position: relative; margin-top: 12px; background: #000; aspect-ratio: 3 / 2; overflow: hidden; border-radius: 8px; }
+/* 鏡像は表示だけ。推論には反転していない映像を渡す */
+#stage > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .9rem; }
+th, td { border-bottom: 1px solid var(--line); padding: 6px 4px; text-align: right; }
+th:first-child, td:first-child { text-align: left; }
+.scroll { overflow-x: auto; }
+pre { overflow: auto; max-height: 320px; font-size: .75rem; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }

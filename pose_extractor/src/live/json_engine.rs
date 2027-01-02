@@ -2578,7 +2578,7 @@ mod tests {
     /// 左上画素が 0 以外のフレームを「右手あり」とみなす認識器
     struct FakeRec;
     impl Recognizer for FakeRec {
-        fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation> {
+        fn observe(&mut self, frame: &Array3<u8>, _t: f64) -> Result<Observation> {
             let has = frame[[0, 0, 0]] > 0;
             let mut feature = [0.0f32; DICT_FEATURE_DIM];
             if has {

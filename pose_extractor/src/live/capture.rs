@@ -557,11 +557,14 @@ impl Drop for FfmpegInput {
 
 /// 1 フレームから手を検出する。実体は Palm + Hand の ONNX、テストでは差し替える
 pub(super) trait HandObserver {
-    fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation>;
+    /// `t` は入力の時刻(秒)
+    fn observe(&mut self, frame: &Array3<u8>, t: f64) -> Result<Observation>;
 }
 
 /// 実際の手検出。認識モデルは読み込まない(`Engine` と違い、`Predictor` を持たない)
 struct HandOnly {
+    /// 抜けた手を直前の位置から補う
+    tracker: crate::hand_tracker::HandTracker,
     palm: Session,
     hand: Session,
     anchors: Vec<[f32; 2]>,
@@ -577,6 +580,7 @@ impl HandOnly {
             .commit_from_file(HAND_MODEL)
             .with_context(|| format!("failed to load hand model: {}", HAND_MODEL))?;
         Ok(Self {
+            tracker: crate::hand_tracker::HandTracker::from_env(),
             palm,
             hand,
             anchors: load_palm_anchors(),
@@ -586,10 +590,10 @@ impl HandOnly {
 }
 
 impl HandObserver for HandOnly {
-    fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation> {
+    fn observe(&mut self, frame: &Array3<u8>, t: f64) -> Result<Observation> {
         let h = frame.shape()[0] as f32;
         let w = frame.shape()[1] as f32;
-        let (feature, left, right) = infer_frame_feature(
+        let (feature, left, right) = infer_frame_feature_tracked(
             frame,
             &mut self.palm,
             &mut self.hand,
@@ -598,6 +602,8 @@ impl HandObserver for HandOnly {
             h,
             self.roi,
             None,
+            &mut self.tracker,
+            t,
         )?;
         Ok(Observation { feature, left, right })
     }
@@ -1683,7 +1689,7 @@ impl<'a> CaptureSession<'a> {
 
     fn process_frame(&mut self, sf: SourceFrame) -> Result<()> {
         self.dims = Some((sf.frame.shape()[1], sf.frame.shape()[0]));
-        let obs = self.detector.observe(&sf.frame)?;
+        let obs = self.detector.observe(&sf.frame, sf.t)?;
         let frame = LiveFrame {
             t: sf.t,
             feature: obs.feature,
@@ -2583,7 +2589,7 @@ mod tests {
 
     struct FakeDetector;
     impl HandObserver for FakeDetector {
-        fn observe(&mut self, _frame: &Array3<u8>) -> Result<Observation> {
+        fn observe(&mut self, _frame: &Array3<u8>, _t: f64) -> Result<Observation> {
             Ok(Observation {
                 feature: [0.0; DICT_FEATURE_DIM],
                 left: false,

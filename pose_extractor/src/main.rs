@@ -1,3 +1,4 @@
+mod hand_tracker;
 mod live;
 #[cfg(test)]
 mod live_diag;
@@ -1501,6 +1502,19 @@ fn infer_frame_feature(
     roi_mode: PalmRoiMode,
     person: Option<&mut PersonDetector>,
 ) -> Result<([f32; DICT_FEATURE_DIM], bool, bool)> {
+    let hands = detect_frame_hands(frame, palm_session, hand_session, palm_anchors, roi_mode, person)?;
+    Ok(frame_hand_feature(&hands, width, height))
+}
+
+/// 1 フレームから手を検出する(Palm → Hand → presence の閾値 → 複数 ROI のときだけ重複統合)。
+fn detect_frame_hands(
+    frame: &Array3<u8>,
+    palm_session: &mut Session,
+    hand_session: &mut Session,
+    palm_anchors: &[[f32; 2]],
+    roi_mode: PalmRoiMode,
+    person: Option<&mut PersonDetector>,
+) -> Result<Vec<Hand>> {
     let palms = run_palm_detection_mode(palm_session, frame, palm_anchors, roi_mode, person)?;
     let mut hands: Vec<Hand> = Vec::new();
     for palm in &palms {
@@ -1513,6 +1527,26 @@ fn infer_frame_feature(
     if roi_mode.is_multi_roi() {
         hands = dedup_hands_by_landmarks(hands, HAND_DEDUP_IOU);
     }
+    Ok(hands)
+}
+
+/// `infer_frame_feature` に追跡(抜けた手の補完)を足したもの。ライブ認識と撮影画面の表示用で、
+/// build-dict と撮影の合否判定では使わない。
+#[allow(clippy::too_many_arguments)]
+fn infer_frame_feature_tracked(
+    frame: &Array3<u8>,
+    palm_session: &mut Session,
+    hand_session: &mut Session,
+    palm_anchors: &[[f32; 2]],
+    width: f32,
+    height: f32,
+    roi_mode: PalmRoiMode,
+    person: Option<&mut PersonDetector>,
+    tracker: &mut hand_tracker::HandTracker,
+    t: f64,
+) -> Result<([f32; DICT_FEATURE_DIM], bool, bool)> {
+    let hands = detect_frame_hands(frame, palm_session, hand_session, palm_anchors, roi_mode, person)?;
+    let hands = tracker.step(hands, t, |b| run_hand_landmark_unthresholded(hand_session, frame, b))?;
     Ok(frame_hand_feature(&hands, width, height))
 }
 

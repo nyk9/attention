@@ -703,6 +703,97 @@ fn live_diag_timing() {
     }
 }
 
+// ---- 追跡(hand_tracker)の前後比較 ----
+
+/// 手の周りを切り出して、左 = 追跡なし / 右 = 追跡あり を並べる(緑 = 補った手)
+fn save_pair(frame: &Array3<u8>, before: &[Hand], after: &[Hand], filled: &Hand, out: &Path) {
+    const S: u32 = 360;
+    let (fh, fw) = (frame.shape()[0] as i32, frame.shape()[1] as i32);
+    let c = (filled.landmarks[9].x, filled.landmarks[9].y);
+    let half = 300.0f32;
+    let k = S as f32 / (2.0 * half);
+    let mut img = ImageBuffer::from_pixel(S * 2 + 6, S, Rgb([255u8, 255, 255]));
+    for (side, hands) in [(0u32, before), (1, after)] {
+        let ox = side * (S + 6);
+        for y in 0..S {
+            for x in 0..S {
+                let (sx, sy) = ((c.0 - half + x as f32 / k) as i32, (c.1 - half + y as f32 / k) as i32);
+                let px = if sx >= 0 && sy >= 0 && sx < fw && sy < fh {
+                    let g = |ch| frame[[sy as usize, sx as usize, ch]];
+                    Rgb([g(0), g(1), g(2)])
+                } else {
+                    Rgb([0, 0, 0])
+                };
+                img.put_pixel(ox + x, y, px);
+            }
+        }
+        for (n, h) in hands.iter().enumerate() {
+            let col = if n >= before.len() { Rgb([0u8, 255, 80]) } else { Rgb([255u8, 0, 200]) };
+            let t = |i: usize| ((h.landmarks[i].x - c.0 + half) * k, (h.landmarks[i].y - c.1 + half) * k);
+            let inside = |p: (f32, f32)| p.0 >= 0.0 && p.1 >= 0.0 && p.0 < S as f32 && p.1 < S as f32;
+            for &(a, b) in HAND_CONNECTIONS {
+                let (p, q) = (t(a), t(b));
+                if inside(p) && inside(q) {
+                    draw_line(&mut img, p.0 + ox as f32, p.1, q.0 + ox as f32, q.1, col, 2);
+                }
+            }
+        }
+    }
+    img.save(out).unwrap();
+}
+
+/// 本番と同じ追跡器を通して、補った手の数・場面・追加時間を出す。
+/// 環境変数は `live_diag_report` と同じ。LIVE_DIAG_STRIDE(既定 2 = カメラ約15fps 相当)。
+/// LIVE_DIAG_OUT を指定すると、補った場面の前後比較画像を書く。
+/// 実行: `cargo test --release live_track_compare -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_track_compare() {
+    let roi = match std::env::var("LIVE_DIAG_ROI").as_deref() {
+        Ok("center") => PalmRoiMode::CenterSquare,
+        _ => PalmRoiMode::FullFrame,
+    };
+    let stride: usize = std::env::var("LIVE_DIAG_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let videos: Vec<PathBuf> = match std::env::var("LIVE_DIAG_VIDEOS") {
+        Ok(v) => std::env::split_paths(&v).collect(),
+        Err(_) => crate::tests::sample_raw_jsl_takes(16),
+    };
+    let out_dir = std::env::var("LIVE_DIAG_OUT").ok().map(PathBuf::from);
+    if let Some(d) = &out_dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let anchors = load_palm_anchors();
+    let mut palm = Session::builder().unwrap().commit_from_file(PALM_MODEL).unwrap();
+    let mut hand = Session::builder().unwrap().commit_from_file(HAND_MODEL).unwrap();
+    for video in &videos {
+        let (info, fps) = fps_of(video);
+        let dir = video.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy().to_string();
+        let name = format!("{}_{}", dir, video.file_stem().unwrap().to_string_lossy());
+        let mut tracker = hand_tracker::HandTracker::default();
+        extract_frames_filtered(&video.to_path_buf(), info.width, info.height, |i| i % stride == 0, |i, frame| {
+            let t0 = std::time::Instant::now();
+            let before = detect_frame_hands(&frame, &mut palm, &mut hand, &anchors, roi, None)?;
+            let t_detect = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = std::time::Instant::now();
+            let mut runs = 0;
+            let after = tracker.step(before.clone(), i as f64 / fps as f64, |b| {
+                runs += 1;
+                run_hand_landmark_unthresholded(&mut hand, &frame, b)
+            })?;
+            let t_track = t1.elapsed().as_secs_f64() * 1000.0;
+            // 列: 動画 / フレーム / 追跡なしの手の数 / ありの手の数 / 追加の Hand 実行回数 / 検出 ms / 追跡 ms
+            println!("TR\t{name}\t{i}\t{}\t{}\t{runs}\t{t_detect:.1}\t{t_track:.1}", before.len(), after.len());
+            if let Some(d) = &out_dir {
+                for h in &after[before.len()..] {
+                    save_pair(&frame, &before, &after, h, &d.join(format!("{name}_{i:04}_t{:.2}.png", h.confidence)));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod unit {
     use super::*;

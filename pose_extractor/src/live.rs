@@ -24,7 +24,7 @@
 //! - モデルと ONNX セッションは起動時に 1 回だけ読み込む
 
 use crate::{
-    downsample_indices, infer_frame_feature, load_palm_anchors, load_model_preprocess,
+    downsample_indices, infer_frame_feature_tracked, load_palm_anchors, load_model_preprocess,
     longest_hit_span, probe_video, select_frame_mode, select_palm_roi, select_video,
     sign_span_frames, span_indices, FrameSelectMode, PalmRoiMode, PersonDetector, DICT_FEATURE_DIM,
     HAND_MODEL, PALM_MODEL, PERSON_MODEL, RAW_JSL_DIR, SIGN_SPAN,
@@ -1057,12 +1057,15 @@ struct Observation {
 
 /// 「フレーム → 特徴」と「特徴列 → タグ」。実体は ONNX + Predictor、テストでは差し替える
 trait Recognizer {
-    fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation>;
+    /// `t` は入力の時刻(秒)
+    fn observe(&mut self, frame: &Array3<u8>, t: f64) -> Result<Observation>;
     fn predict(&self, flat: &[f32], frames: usize, k: usize) -> Vec<(String, f32)>;
 }
 
 /// 実際の認識器。ONNX セッションと Predictor を**起動時に 1 回だけ**読み込んで使い回す
 struct Engine {
+    /// 抜けた手を直前の位置から補う
+    tracker: crate::hand_tracker::HandTracker,
     palm: Session,
     hand: Session,
     anchors: Vec<[f32; 2]>,
@@ -1090,6 +1093,7 @@ impl Engine {
         let predictor = Predictor::load(model_dir)
             .map_err(|e| anyhow::anyhow!("認識モデルの読み込みに失敗: {}", e))?;
         Ok(Self {
+            tracker: crate::hand_tracker::HandTracker::from_env(),
             palm,
             hand,
             anchors: load_palm_anchors(),
@@ -1111,10 +1115,10 @@ impl Engine {
 }
 
 impl Recognizer for Engine {
-    fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation> {
+    fn observe(&mut self, frame: &Array3<u8>, t: f64) -> Result<Observation> {
         let h = frame.shape()[0] as f32;
         let w = frame.shape()[1] as f32;
-        let (feature, left, right) = infer_frame_feature(
+        let (feature, left, right) = infer_frame_feature_tracked(
             frame,
             &mut self.palm,
             &mut self.hand,
@@ -1123,6 +1127,8 @@ impl Recognizer for Engine {
             h,
             self.roi,
             self.person.as_mut(),
+            &mut self.tracker,
+            t,
         )?;
         // デバッグ書き出し(既定オフ)。間引き対象のフレームだけ、Palm の生スコア
         // (閾値 0.5 で切る前の最大値)を測ってファイル名に入れる
@@ -1642,7 +1648,7 @@ fn run_session(
             }
             return Ok(lp.results);
         };
-        let obs = lp.rec.observe(&sf.frame)?;
+        let obs = lp.rec.observe(&sf.frame, sf.t)?;
         let frame = LiveFrame {
             t: sf.t,
             feature: obs.feature,
@@ -2676,7 +2682,7 @@ mod tests {
     /// 左上画素が 0 以外のフレームを「手あり」とみなす
     struct FakeRecognizer;
     impl Recognizer for FakeRecognizer {
-        fn observe(&mut self, frame: &Array3<u8>) -> Result<Observation> {
+        fn observe(&mut self, frame: &Array3<u8>, _t: f64) -> Result<Observation> {
             let has = frame[[0, 0, 0]] > 0;
             let mut feature = [0.0f32; DICT_FEATURE_DIM];
             feature[0] = frame[[0, 0, 0]] as f32; // 識別用にフレーム値を載せる
@@ -3364,7 +3370,7 @@ mod tests {
             PalmRoiMode::CenterSquare,
         )
         .unwrap();
-        let obs = engine.observe(&frame).unwrap();
+        let obs = engine.observe(&frame, 0.0).unwrap();
         eprintln!("replay: left={} right={}", obs.left, obs.right);
         assert!(obs.left || obs.right);
     }
